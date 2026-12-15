@@ -12,11 +12,6 @@ import math
 import sys
 from pathlib import Path
 
-# Ensure repo root is on sys.path when executed as `python simulation/validate_prober.py`
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
-
 import matplotlib
 
 matplotlib.use("Agg")
@@ -46,6 +41,7 @@ from simulation.motion_profile import (
 )
 
 PLOTS_DIR = Path(__file__).resolve().parent / "plots"
+GENERATED_PLOTS_DIR = PLOTS_DIR / "generated"
 
 
 def _status_str(ok: bool) -> str:
@@ -217,6 +213,7 @@ def _save_gear_ratio_trade_plot(
 def _save_wafer_y_sensitivity_plot(
     rows: list[WaferYSensitivityRow],
     out_path: Path,
+    geared_ratio: float = 6.0,
 ) -> None:
     """Plot non-destructive WAFER_CENTER_Y sensitivity sweep (min gamma & worst-case error)."""
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.0, 5.0))
@@ -240,7 +237,7 @@ def _save_wafer_y_sensitivity_plot(
     ax1.legend(loc="lower right", fontsize=8.5)
 
     ax2.plot(wys, err_dir, "o-", color="#d62728", lw=2.2, label="1/16 Direct Drive (1:1)")
-    ax2.plot(wys, err_gear, "s-", color="#2ca02c", lw=2.2, label=f"1/16 Geared ({cfg.GEAR_RATIO:.0f}:1)")
+    ax2.plot(wys, err_gear, "s-", color="#2ca02c", lw=2.2, label=f"1/16 Geared ({geared_ratio:.0f}:1)")
     ax2.axhline(
         cfg.SPEC_MAX_POS_ERROR_MM,
         color="#1f77b4",
@@ -381,11 +378,11 @@ def run_validation(save_plots: bool = True) -> bool:
     fw_sync = cfg.check_firmware_config_sync()
     if fw_sync.found:
         print(
-            f"Firmware config.h sync: {_status_str(fw_sync.matched)}"
+            f"Archived MCU config.h sync: {_status_str(fw_sync.matched)}"
             + ("" if fw_sync.matched else f" ({'; '.join(fw_sync.mismatches)})")
         )
     else:
-        print("Firmware config.h sync: SKIPPED (firmware/config.h not found yet)")
+        print("Archived MCU config.h sync: SKIPPED (active target is GRBL 1.1)")
 
     # -------------------------------------------------------------------------
     # 1. IK / FK & QUANTIZED STEPPER POSITIONING ACCURACY
@@ -651,31 +648,32 @@ def run_validation(save_plots: bool = True) -> bool:
     # 7. SAVE VALIDATION PLOTS
     # -------------------------------------------------------------------------
     if save_plots:
-        PLOTS_DIR.mkdir(parents=True, exist_ok=True)
-        p_quant = PLOTS_DIR / "wafer_quantization_heatmap.png"
-        p_gear = PLOTS_DIR / "gear_ratio_trade_study.png"
-        p_wy = PLOTS_DIR / "wafer_y_sensitivity.png"
-        p_motion = PLOTS_DIR / "motion_profile_10mm.png"
-        p_drift = PLOTS_DIR / "dwell_drift_comparison.png"
+        GENERATED_PLOTS_DIR.mkdir(parents=True, exist_ok=True)
+        p_quant = GENERATED_PLOTS_DIR / "wafer_quantization_heatmap.png"
+        p_gear = GENERATED_PLOTS_DIR / "gear_ratio_trade_study.png"
+        p_wy = GENERATED_PLOTS_DIR / "wafer_y_sensitivity.png"
+        p_motion = GENERATED_PLOTS_DIR / "motion_profile_10mm.png"
+        p_drift = GENERATED_PLOTS_DIR / "dwell_drift_comparison.png"
 
         _save_quantization_and_gamma_plot(grid_samples, p_quant)
         _save_gear_ratio_trade_plot(study_rows, p_gear)
-        _save_wafer_y_sensitivity_plot(wafer_y_rows, p_wy)
+        _save_wafer_y_sensitivity_plot(wafer_y_rows, p_wy, geared_ratio=6.0)
         _save_motion_profile_plot(move_results[0], p_motion)
         _save_drift_plot(off_dis, off_ena, dem_dis, dem_ena, p_drift)
-        print(f"\nSaved 8 validation & dual-version comparison plots to: {PLOTS_DIR}")
+        print(f"\nSaved 5 generated validation plots to: {GENERATED_PLOTS_DIR}")
+        print(f"Saved 3 doc-referenced comparison plots to: {PLOTS_DIR}")
 
     # -------------------------------------------------------------------------
     # 8. FINAL PASS / FAIL SUMMARY
     # -------------------------------------------------------------------------
     checks = [
-        (f"Firmware config.h sync (1/{cfg.MICROSTEPPING} + {cfg.GEAR_RATIO:.0f}:1)", fw_sync.matched, "matched" if fw_sync.found else "skipped"),
+        (f"Archived MCU config.h sync (1/{cfg.MICROSTEPPING} + {cfg.GEAR_RATIO:.0f}:1)", fw_sync.matched, "matched" if fw_sync.found else "skipped"),
         ("IK/FK round-trip accuracy (< 1e-9 mm)", check_ik_fk, f"max={max_rt_err:.2e} mm"),
         (
-            f"Max positioning error <= {cfg.SPEC_MAX_POS_ERROR_MM:.2f} mm (100% 300 mm wafer)",
+            f"Target Geared Spec (1/16 + 6:1 <= {cfg.SPEC_MAX_POS_ERROR_MM:.2f} mm, 100% wafer)",
             check_pos_err,
             f"6:1={geared_spec_row.max_error_657_pads_mm:.4f}/{geared_spec_row.max_error_full_circle_mm:.4f} mm "
-            f"(active 1/{cfg.MICROSTEPPING}+{cfg.GEAR_RATIO:g}:1={selected_row.max_error_657_pads_mm:.4f} mm)",
+            f"[info: benchtop 1:1={selected_row.max_error_657_pads_mm:.4f} mm]",
         ),
         (
             f"Travel speed >= 10 mm/s & Uno step rate <= 30 kHz",

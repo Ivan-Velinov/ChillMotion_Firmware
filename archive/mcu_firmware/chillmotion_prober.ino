@@ -95,6 +95,7 @@ chillmotion::MotionController g_controller(g_hw);
 
 char g_rx_buf[64];
 std::uint8_t g_rx_len = 0U;
+bool g_rx_overflow = false;
 
 void print_status() {
     const auto fk = g_controller.current_pose();
@@ -191,11 +192,18 @@ void poll_serial() {
     while (Serial.available() > 0) {
         const char ch = static_cast<char>(Serial.read());
         if (ch == '\r' || ch == '\n') {
-            g_rx_buf[g_rx_len] = '\0';
-            handle_line(g_rx_buf);
+            if (g_rx_overflow) {
+                Serial.println(F("ERR LINE TOO LONG"));
+            } else {
+                g_rx_buf[g_rx_len] = '\0';
+                handle_line(g_rx_buf);
+            }
             g_rx_len = 0U;
+            g_rx_overflow = false;
         } else if (g_rx_len < sizeof(g_rx_buf) - 1U) {
             g_rx_buf[g_rx_len++] = ch;
+        } else {
+            g_rx_overflow = true;
         }
     }
 }

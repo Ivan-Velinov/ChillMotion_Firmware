@@ -134,6 +134,7 @@ constexpr double MAX_JOINT_SPEED_DEG_S   = 30.0;   ///< Cruise angular velocity 
 constexpr double MAX_JOINT_ACCEL_DEG_S2  = 120.0;  ///< Angular acceleration / deceleration (deg/s^2)
 constexpr double MIN_STEP_RATE_HZ        = 20.0;   ///< Start/stop step-rate floor (Hz) to bound initial interval
 constexpr double HOMING_SPEED_DEG_S      = 8.0;    ///< Slow approach speed during switch homing (deg/s)
+constexpr std::uint32_t MAX_HOMING_STEPS = STEPS_PER_REV + (STEPS_PER_REV / 4U);  ///< 1.25 rev runaway safety limit
 
 constexpr double MAX_STEP_RATE_HZ        = MAX_JOINT_SPEED_DEG_S * STEPS_PER_DEG;    // 266.67 Hz
 constexpr double MAX_STEP_ACCEL_HZ_S     = MAX_JOINT_ACCEL_DEG_S2 * STEPS_PER_DEG;   // 1,066.67 steps/s^2

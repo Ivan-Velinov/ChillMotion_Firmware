@@ -1,19 +1,22 @@
-"""Tuning configuration, live hardware metrics, and JSON preset persistence."""
+"""Tuning configuration, live hardware metrics, and JSON preset persistence.
+
+Self-contained inside ``chillmotion`` (zero reverse dependency on ``gui/``).
+"""
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 import json
-import math
 from pathlib import Path
 
-from firmware import gcode_config as fw_cfg
-from firmware.gcode_controller import (
-    GrblGcodeController,
+from chillmotion import config as cfg
+from chillmotion.gcode import GrblGcodeController
+from chillmotion.kinematics import (
     compute_chamber_center_y,
-    solve_5bar_fk,
-    solve_5bar_ik,
+    generate_wafer_pad_grid,
+    solve_ik,
+    worst_case_box_error_mm,
 )
 
 # =============================================================================
@@ -28,32 +31,34 @@ LAYOUT_PRESETS: dict[str, tuple[str, float, float]] = {
 
 GEAR_RATIO_OPTIONS: tuple[float, ...] = (1.0, 3.0, 4.0, 5.0, 6.0)
 MICROSTEPPING_OPTIONS: tuple[int, ...] = (16, 32)
-UNO_MAX_STEP_RATE_HZ: float = 30_000.0
-SPEC_MAX_POS_ERROR_MM: float = 0.25
+UNO_MAX_STEP_RATE_HZ: float = cfg.ARDUINO_UNO_GRBL_MAX_STEP_HZ
+SPEC_MAX_POS_ERROR_MM: float = cfg.SPEC_MAX_POS_ERROR_MM
+
+DEFAULT_PRESETS_PATH: Path = Path(__file__).resolve().parent / "default_presets.json"
 
 
 @dataclass(frozen=True)
 class ProberConfig:
-    """Complete GUI motion, dwell, hardware, and layout configuration."""
+    """Complete prober motion, dwell, hardware, and layout configuration."""
 
     # Motion & smoothness
-    max_speed_deg_min: float = fw_cfg.FEED_DEG_PER_MIN
-    accel_deg_s2: float = fw_cfg.MAX_JOINT_ACCEL_DEG_S2
+    max_speed_deg_min: float = cfg.FEED_DEG_PER_MIN
+    accel_deg_s2: float = cfg.MAX_JOINT_ACCEL_DEG_S2
     speed_scale_pct: int = 100
-    step_mm: float = fw_cfg.STEP_MM
+    step_mm: float = cfg.STEP_MM
 
     # Dwell & timing
     dwell_mode: str = "demo"  # "demo" | "official" | "custom"
     custom_dwell_s: float = 5.0
-    settle_time_s: float = fw_cfg.SETTLE_TIME_S
-    post_dwell_hold_s: float = fw_cfg.POST_DWELL_HOLD_S
+    settle_time_s: float = cfg.SETTLE_TIME_S
+    post_dwell_hold_s: float = cfg.POST_DWELL_HOLD_S
 
     # Hardware & layout (defaults match real 1:1 A4988 benchtop rig)
     layout_preset: str = "baseline_204_3"
-    wafer_center_y_mm: float = fw_cfg.WAFER_CENTER_Y_MM
-    chamber_center_y_mm: float = fw_cfg.CHAMBER_CENTER_Y_MM
-    gear_ratio: float = fw_cfg.GEAR_RATIO
-    microstepping: int = fw_cfg.MICROSTEPPING
+    wafer_center_y_mm: float = cfg.WAFER_CENTER_Y_MM
+    chamber_center_y_mm: float = cfg.CHAMBER_CENTER_Y_MM
+    gear_ratio: float = cfg.GEAR_RATIO
+    microstepping: int = cfg.MICROSTEPPING
     release_at_end: bool = False
 
     def validate(self) -> None:
@@ -86,14 +91,14 @@ class ProberConfig:
     @property
     def active_dwell_s(self) -> float:
         if self.dwell_mode == "demo":
-            return fw_cfg.DWELL_DEMO_S
+            return cfg.DWELL_DEMO_S
         if self.dwell_mode == "official":
-            return fw_cfg.DWELL_OFFICIAL_S
+            return cfg.DWELL_OFFICIAL_S
         return float(self.custom_dwell_s)
 
     @property
     def steps_per_deg(self) -> float:
-        return (fw_cfg.FULL_STEPS_PER_REV * self.microstepping * self.gear_ratio) / 360.0
+        return (cfg.FULL_STEPS_PER_REV * self.microstepping * self.gear_ratio) / 360.0
 
     @property
     def effective_feed_deg_min(self) -> float:
@@ -126,57 +131,36 @@ def _cached_wafer_metrics(
     gear_ratio: float,
 ) -> tuple[float, float, int, int, float]:
     """Compute worst-case +/-0.5-step error, min gamma, reachability, and clearance across wafer pads."""
-    steps_per_deg = (fw_cfg.FULL_STEPS_PER_REV * microstepping * gear_ratio) / 360.0
+    steps_per_deg = (cfg.FULL_STEPS_PER_REV * microstepping * gear_ratio) / 360.0
     half_step_deg = 0.5 / steps_per_deg
+    pads = generate_wafer_pad_grid(wafer_center_y_mm=wafer_center_y_mm)
 
-    max_ix = int(math.ceil(fw_cfg.WAFER_RADIUS_MM / fw_cfg.WAFER_PAD_WIDTH_MM))
-    max_iy = int(math.ceil(fw_cfg.WAFER_RADIUS_MM / fw_cfg.WAFER_PAD_HEIGHT_MM))
-
-    total_pads = 0
+    total_pads = len(pads)
     reachable_pads = 0
     worst_err = 0.0
     min_gamma = 180.0
     min_clr = float("inf")
 
-    for ix in range(-max_ix, max_ix + 1):
-        for iy in range(-max_iy, max_iy + 1):
-            cx = fw_cfg.WAFER_CENTER_X_MM + ix * fw_cfg.WAFER_PAD_WIDTH_MM
-            cy = wafer_center_y_mm + iy * fw_cfg.WAFER_PAD_HEIGHT_MM
-            half_w = fw_cfg.WAFER_PAD_WIDTH_MM * 0.5
-            half_h = fw_cfg.WAFER_PAD_HEIGHT_MM * 0.5
-            corners = (
-                (cx - half_w, cy - half_h),
-                (cx + half_w, cy - half_h),
-                (cx - half_w, cy + half_h),
-                (cx + half_w, cy + half_h),
-            )
-            if not all(
-                math.hypot(px - fw_cfg.WAFER_CENTER_X_MM, py - wafer_center_y_mm)
-                <= fw_cfg.WAFER_RADIUS_MM
-                for px, py in corners
-            ):
-                continue
+    for cx, cy in pads:
+        try:
+            ik = solve_ik(cx, cy, chamber_center_y_mm=chamber_center_y_mm)
+        except ValueError:
+            continue
 
-            total_pads += 1
-            try:
-                ik = solve_5bar_ik(cx, cy, chamber_center_y_mm=chamber_center_y_mm)
-            except ValueError:
-                continue
+        reachable_pads += 1
+        min_gamma = min(min_gamma, ik.transmission_deg)
+        min_clr = min(min_clr, ik.wall_clearance_mm)
 
-            reachable_pads += 1
-            min_gamma = min(min_gamma, ik.transmission_deg)
-            min_clr = min(min_clr, ik.wall_clearance_mm)
-
-            for dl in (-half_step_deg, half_step_deg):
-                for dr in (-half_step_deg, half_step_deg):
-                    fk_c = solve_5bar_fk(
-                        ik.theta_l_deg + dl,
-                        ik.theta_r_deg + dr,
-                        chamber_center_y_mm=chamber_center_y_mm,
-                    )
-                    err = math.hypot(fk_c.joint_p[0] - cx, fk_c.joint_p[1] - cy)
-                    if err > worst_err:
-                        worst_err = err
+        err = worst_case_box_error_mm(
+            cx,
+            cy,
+            ik.theta_l_deg,
+            ik.theta_r_deg,
+            half_step_deg,
+            chamber_center_y_mm=chamber_center_y_mm,
+        )
+        if err > worst_err:
+            worst_err = err
 
     if reachable_pads == 0:
         min_gamma = 0.0
@@ -185,10 +169,10 @@ def _cached_wafer_metrics(
 
 
 def compute_config_metrics(config: ProberConfig) -> ConfigMetrics:
-    """Validate `config` and return live computed GRBL/accuracy summary metrics."""
+    """Validate ``config`` and return live computed GRBL/accuracy summary metrics."""
     config.validate()
     steps_per_deg = config.steps_per_deg
-    steps_per_rev = int(round(fw_cfg.FULL_STEPS_PER_REV * config.microstepping * config.gear_ratio))
+    steps_per_rev = int(round(cfg.FULL_STEPS_PER_REV * config.microstepping * config.gear_ratio))
     eff_feed = config.effective_feed_deg_min
     peak_hz = (eff_feed / 60.0) * steps_per_deg
     worst_err, min_gamma, reachable, total, min_clr = _cached_wafer_metrics(
@@ -214,7 +198,7 @@ def compute_config_metrics(config: ProberConfig) -> ConfigMetrics:
 
 
 def build_controller(config: ProberConfig) -> GrblGcodeController:
-    """Instantiate a `GrblGcodeController` strictly matching `config`."""
+    """Instantiate a ``GrblGcodeController`` strictly matching ``config``."""
     config.validate()
     dwell_override = config.custom_dwell_s if config.dwell_mode == "custom" else None
     return GrblGcodeController(
@@ -272,11 +256,10 @@ def default_presets() -> dict[str, ProberConfig]:
 
 
 class PresetStore:
-    """Loads and saves named `ProberConfig` profiles in JSON format."""
+    """Loads and saves named ``ProberConfig`` profiles in JSON format."""
 
     def __init__(self, path: str | Path | None = None) -> None:
-        default_path = Path(__file__).resolve().parent / "presets.json"
-        self.path: Path = default_path if path is None else Path(path)
+        self.path: Path = DEFAULT_PRESETS_PATH if path is None else Path(path)
 
     def load_all(self) -> dict[str, ProberConfig]:
         """Return all presets from disk (creating defaults if file does not exist)."""

@@ -1,19 +1,9 @@
-"""Direct Validator for firmware/gcode_controller.py GRBL G-Code Output.
+"""Direct Validator for ``chillmotion.gcode`` GRBL G-Code Output.
 
-Imports ``firmware.gcode_config`` and ``firmware.gcode_controller`` directly,
-generates GRBL G-code programs in Official (30.0 s), DEMO_MODE (2.0 s), and
-``release_at_end=True`` modes, and enforces:
-  1. 1-to-1 sync of GRBL settings (``$1=255``, ``$100/$101=53.333`` for A4988
-     1/16 microstepping + 6:1 gear ratio, ``$110/$111=1800.0``, ``$120/$121=120.0``).
-  2. Zero mid-run ``$1=`` EEPROM writes (``$1=255`` emitted once in startup header;
-     optional ``$1=25`` emitted once at the very end of the job when ``release_at_end=True``).
-  3. Probe-retraction safety for joint-space ``G1`` arcs: ``PROBE_RETRACT_CMD`` at
-     startup before any ``G1``, every ``G1`` executed while retracted, exact
-     ``G1 -> settle G4 -> PROBE_DEPLOY_CMD -> dwell G4 -> PROBE_RETRACT_CMD -> post-hold G4``
-     sequence at every waypoint, and runtime ``ProbeSafetyError`` enforcement when
-     attempting a ``G1`` while deployed.
-  4. Kinematics & speed verification (<= 0.25 mm quantized error, >= 10 mm/s speed,
-     peak step rate <= 30 kHz Arduino Uno GRBL ceiling, non-blocking streamer).
+Imports ``chillmotion.config``, ``chillmotion.gcode``, and ``chillmotion.kinematics``
+directly and enforces GRBL settings sync, zero mid-run ``$1=`` EEPROM writes,
+probe-retraction safety (including explicit zero-deploy return-to-home), kinematics
+quantization accuracy, travel speed, step rate, and non-blocking streaming.
 """
 
 from __future__ import annotations
@@ -21,19 +11,17 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass
-
 from typing import Sequence
 
-from firmware import gcode_config as fw_gcfg
-from firmware.gcode_controller import (
+from chillmotion import config as cfg
+from chillmotion.gcode import (
     GcodeProgram,
     GrblGcodeController,
     GrblNonBlockingStreamer,
     ProbeSafetyError,
     build_default_waypoints,
 )
-from simulation import config as cfg
-from simulation.kinematics import (
+from chillmotion.kinematics import (
     angle_to_steps,
     solve_fk,
     solve_ik,
@@ -113,8 +101,8 @@ def audit_gcode_program(
     mode_label: str | None = None,
 ) -> GcodeModeAudit:
     """Audit a generated ``GcodeProgram`` against GRBL safety, kinematics, and timing invariants."""
-    retract_cmd = fw_gcfg.PROBE_RETRACT_CMD.strip()
-    deploy_cmd = fw_gcfg.PROBE_DEPLOY_CMD.strip()
+    retract_cmd = cfg.PROBE_RETRACT_CMD.strip()
+    deploy_cmd = cfg.PROBE_DEPLOY_CMD.strip()
 
     exp_steps_per_deg = cfg.STEPS_PER_DEG if expected_steps_per_deg is None else float(expected_steps_per_deg)
     exp_max_feed = (
@@ -133,7 +121,7 @@ def audit_gcode_program(
     exp_post = cfg.POST_DWELL_HOLD_MS / 1000.0 if expected_post_hold_s is None else float(expected_post_hold_s)
 
     expected_settings = {
-        "$1": float(fw_gcfg.GRBL_STEP_IDLE_LOCK),
+        "$1": float(cfg.GRBL_STEP_IDLE_LOCK),
         "$100": round(exp_steps_per_deg, 3),
         "$101": round(exp_steps_per_deg, 3),
         "$110": round(exp_max_feed, 1),
@@ -149,11 +137,13 @@ def audit_gcode_program(
         if code:
             exec_lines.append(code)
 
-    # Locate first G1 and last G4 to define the active move/dwell loop
+    # Locate first G1 and final motion/dwell line to define the active move/dwell loop
     g1_indices = [idx for idx, line in enumerate(exec_lines) if _RE_G1.match(line)]
     g4_indices = [idx for idx, line in enumerate(exec_lines) if _RE_G4.match(line)]
     first_g1_idx = g1_indices[0] if g1_indices else -1
+    last_g1_idx = g1_indices[-1] if g1_indices else -1
     last_g4_idx = g4_indices[-1] if g4_indices else -1
+    last_active_idx = max(last_g1_idx, last_g4_idx)
 
     parsed_initial_settings: dict[str, float] = {}
     current_lock_val: float | None = None
@@ -226,6 +216,7 @@ def audit_gcode_program(
             current_seq.append(("G4", float(m_g4.group(1))))
             continue
 
+    trailing_seq_after_final_g1 = bool(current_seq)
     if current_seq:
         waypoint_sequences.append(current_seq)
 
@@ -241,7 +232,7 @@ def audit_gcode_program(
     midrun_dollar1 = [
         (idx, val)
         for idx, val in dollar1_events
-        if first_g1_idx >= 0 and last_g4_idx >= 0 and first_g1_idx <= idx <= last_g4_idx
+        if first_g1_idx >= 0 and last_active_idx >= 0 and first_g1_idx <= idx <= last_active_idx
     ]
     zero_midrun_ok = len(midrun_dollar1) == 0
 
@@ -249,15 +240,15 @@ def audit_gcode_program(
         end_release_ok = (
             len(dollar1_events) == 2
             and dollar1_events[0][0] < first_g1_idx
-            and dollar1_events[0][1] == float(fw_gcfg.GRBL_STEP_IDLE_LOCK)
-            and dollar1_events[1][0] > last_g4_idx
-            and dollar1_events[1][1] == float(fw_gcfg.GRBL_POST_HOLD_IDLE_MS)
+            and dollar1_events[0][1] == float(cfg.GRBL_STEP_IDLE_LOCK)
+            and dollar1_events[1][0] > last_active_idx
+            and dollar1_events[1][1] == float(cfg.GRBL_POST_HOLD_IDLE_MS)
         )
     else:
         end_release_ok = (
             len(dollar1_events) == 1
             and dollar1_events[0][0] < first_g1_idx
-            and dollar1_events[0][1] == float(fw_gcfg.GRBL_STEP_IDLE_LOCK)
+            and dollar1_events[0][1] == float(cfg.GRBL_STEP_IDLE_LOCK)
         )
 
     # 3. Verify G92 home pose matches solve_ik(*waypoints[0])
@@ -303,21 +294,30 @@ def audit_gcode_program(
         max_joint_accel_deg_s2=a_emitted_deg_s2,
     )
 
-    # 6. Verify exact per-waypoint sequence:
+    # 6. Verify exact per-waypoint sequence using explicit program metadata:
     #    G4 P<settle> -> PROBE_DEPLOY_CMD -> G4 P<dwell> -> PROBE_RETRACT_CMD -> G4 P<post_hold>
-    expected_wp_count = len(waypoints) - 1
+    #    AND enforce that an explicit return-to-home final leg performs NO probe deploy or dwell.
+    returns_home = program.has_return_to_home
+    expected_wp_count = program.probed_waypoint_count
+    no_return_home_probe_ok = (not returns_home) or (
+        not trailing_seq_after_final_g1 and probe_deployed is False
+    )
 
-    seq_ok = len(waypoint_sequences) == expected_wp_count and all(
-        len(seq) == 5
-        and seq[0][0] == "G4"
-        and math.isclose(seq[0][1], exp_settle, abs_tol=1e-2)
-        and seq[1][0] == "DEPLOY"
-        and seq[2][0] == "G4"
-        and math.isclose(seq[2][1], exp_dwell, abs_tol=1e-2)
-        and seq[3][0] == "RETRACT"
-        and seq[4][0] == "G4"
-        and math.isclose(seq[4][1], exp_post, abs_tol=1e-2)
-        for seq in waypoint_sequences
+    seq_ok = (
+        no_return_home_probe_ok
+        and len(waypoint_sequences) == expected_wp_count
+        and all(
+            len(seq) == 5
+            and seq[0][0] == "G4"
+            and math.isclose(seq[0][1], exp_settle, abs_tol=1e-2)
+            and seq[1][0] == "DEPLOY"
+            and seq[2][0] == "G4"
+            and math.isclose(seq[2][1], exp_dwell, abs_tol=1e-2)
+            and seq[3][0] == "RETRACT"
+            and seq[4][0] == "G4"
+            and math.isclose(seq[4][1], exp_post, abs_tol=1e-2)
+            for seq in waypoint_sequences
+        )
     )
     dwell_ok = seq_ok
 
@@ -406,6 +406,7 @@ def _audit_gcode_program(
         include_grbl_settings=True,
         release_at_end=release_at_end,
         wafer_center_y_mm=wafer_center_y_mm,
+        return_to_home=True,
     )
     return audit_gcode_program(
         program,
@@ -434,8 +435,9 @@ def validate_geared_accuracy_gcode(
         include_grbl_settings=True,
         release_at_end=False,
         wafer_center_y_mm=wafer_center_y_mm,
+        return_to_home=True,
     )
-    expected_steps_per_deg = (fw_gcfg.FULL_STEPS_PER_REV * cfg.MICROSTEPPING * gear_ratio) / 360.0
+    expected_steps_per_deg = (cfg.FULL_STEPS_PER_REV * cfg.MICROSTEPPING * gear_ratio) / 360.0
     return audit_gcode_program(
         program,
         waypoints=waypoints,

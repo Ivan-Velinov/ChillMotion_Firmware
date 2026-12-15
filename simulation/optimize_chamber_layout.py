@@ -19,14 +19,9 @@ from __future__ import annotations
 
 import argparse
 import math
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
 
 import matplotlib
 
@@ -35,13 +30,12 @@ import matplotlib.pyplot as plt
 from matplotlib.patches import Circle, Rectangle
 import numpy as np
 
-import cad_parameters as cad
+from chillmotion import cad_parameters as cad
+from chillmotion.kinematics import solve_ik, worst_case_box_error_mm
 from simulation import config as cfg
 from simulation.kinematics import (
     _sample_continuous_wafer_circle,
     generate_wafer_pad_centers,
-    solve_fk,
-    solve_ik,
 )
 
 PLOTS_DIR = Path(__file__).resolve().parent / "plots"
@@ -177,17 +171,6 @@ def _maximize_1d(fn, lo: float, hi: float, coarse_steps: int = 160) -> tuple[flo
     return best_x, fn(best_x)
 
 
-def _worst_box_err(x: float, y: float, tl: float, tr: float, half_deg: float) -> float:
-    worst = 0.0
-    for dl in (-half_deg, half_deg):
-        for dr in (-half_deg, half_deg):
-            fk = solve_fk(tl + dl, tr + dr)
-            err = math.hypot(fk.x_mm - x, fk.y_mm - y)
-            if err > worst:
-                worst = err
-    return worst
-
-
 def evaluate_candidate(
     wafer_y: float,
     base_pad_offsets: Sequence[tuple[float, float]],
@@ -255,9 +238,9 @@ def evaluate_candidate(
     for ms in ms_to_run:
         for gr in gears_to_run:
             half_deg = 0.5 / ((cfg.FULL_STEPS_PER_REV * ms * gr) / 360.0)
-            p_errs = [_worst_box_err(px, py, tl, tr, half_deg) for px, py, tl, tr, _ in pad_ik]
+            p_errs = [worst_case_box_error_mm(px, py, tl, tr, half_deg) for px, py, tl, tr, _ in pad_ik]
             r_errs = (
-                [_worst_box_err(px, py, tl, tr, half_deg) for px, py, tl, tr, _ in rim_ik]
+                [worst_case_box_error_mm(px, py, tl, tr, half_deg) for px, py, tl, tr, _ in rim_ik]
                 if rim_ik
                 else [float("inf")]
             )

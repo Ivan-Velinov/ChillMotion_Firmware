@@ -28,6 +28,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
+from chillmotion.kinematics import solve_fk, solve_ik, worst_case_box_error_mm
 from simulation import config as cfg
 from simulation.drift_model import simulate_dwell_drift
 from simulation.kinematics import (
@@ -35,8 +36,6 @@ from simulation.kinematics import (
     _sample_continuous_wafer_circle,
     generate_wafer_pad_centers,
     run_wafer_y_sensitivity_sweep,
-    solve_fk,
-    solve_ik,
 )
 from simulation.motion_profile import simulate_coordinated_move
 
@@ -108,17 +107,6 @@ class DualVersionComparisonResult:
     all_passed: bool
 
 
-def _worst_box_err(x: float, y: float, tl: float, tr: float, half_deg: float) -> float:
-    worst = 0.0
-    for dl in (-half_deg, half_deg):
-        for dr in (-half_deg, half_deg):
-            fk = solve_fk(tl + dl, tr + dr)
-            err = math.hypot(fk.x_mm - x, fk.y_mm - y)
-            if err > worst:
-                worst = err
-    return worst
-
-
 def evaluate_wafer_version(
     name: str,
     wafer_center_y_mm: float,
@@ -172,10 +160,10 @@ def evaluate_wafer_version(
             half_deg = 0.5 / steps_per_deg
 
             p_errs = [
-                _worst_box_err(px, py, tl, tr, half_deg) for px, py, tl, tr, _ in pad_ik
+                worst_case_box_error_mm(px, py, tl, tr, half_deg) for px, py, tl, tr, _ in pad_ik
             ]
             r_errs = [
-                _worst_box_err(px, py, tl, tr, half_deg) for px, py, tl, tr, _ in rim_ik
+                worst_case_box_error_mm(px, py, tl, tr, half_deg) for px, py, tl, tr, _ in rim_ik
             ]
 
             if ms == 16 and math.isclose(gr, 6.0):

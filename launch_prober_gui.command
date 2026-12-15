@@ -59,7 +59,22 @@ if ! "$VENV_PY" -c "import PySide6.QtWidgets, serial, matplotlib, numpy" >/dev/n
     fi
 fi
 
-"$VENV_PY" gui/prober_gui.py "$@"
+if ! "$VENV_PY" -c "import chillmotion" >/dev/null 2>&1; then
+    echo "[ChillMotion] Installing editable chillmotion package ..."
+    if command -v uv >/dev/null 2>&1; then
+        uv pip install --python "$VENV_PY" --no-deps -e .
+    else
+        "$VENV_PY" -m pip install --no-deps -e .
+    fi
+
+    if [ $? -ne 0 ]; then
+        echo "[ChillMotion] ERROR: Editable package installation failed."
+        pause_on_error
+        exit 1
+    fi
+fi
+
+"$VENV_PY" -m gui.prober_gui "$@"
 EXIT_CODE=$?
 if [ "$EXIT_CODE" -ne 0 ]; then
     echo "[ChillMotion] Application exited with error code $EXIT_CODE."

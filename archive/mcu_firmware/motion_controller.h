@@ -171,9 +171,10 @@ private:
     std::uint32_t next_step_interval_us_ = 0;
     std::uint32_t phase_start_ms_        = 0;
 
-    // Homing completion flags
+    // Homing completion flags & runaway step-limit guard
     bool homed_l_ = false;
     bool homed_r_ = false;
+    std::uint32_t homing_steps_taken_ = 0U;
 };
 
 }  // namespace chillmotion

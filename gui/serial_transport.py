@@ -14,9 +14,10 @@ from typing import Any
 import serial
 from serial.tools import list_ports
 
-from firmware import gcode_config as fw_cfg
+from chillmotion import config as fw_cfg
 
 _RE_STATUS = re.compile(r"^<([^|>]+)(.*)>$")
+_RE_SETTING_ASSIGN = re.compile(r"^(\$\d+)=([+-]?\d+(?:\.\d+)?)$")
 _RE_G1_LINE = re.compile(
     r"^G1\s+X([+-]?\d+(?:\.\d+)?)\s+Y([+-]?\d+(?:\.\d+)?)(?:\s+F([+-]?\d+(?:\.\d+)?))?$"
 )
@@ -65,18 +66,30 @@ def parse_grbl_status(
     wpos: tuple[float, float] | None = None
 
     for part in fields:
-        if part.startswith("WCO:"):
-            vals = part[4:].split(",")
-            if len(vals) >= 2:
-                wco_x, wco_y = float(vals[0]), float(vals[1])
-        elif part.startswith("MPos:"):
-            vals = part[5:].split(",")
-            if len(vals) >= 2:
-                mpos = (float(vals[0]), float(vals[1]))
-        elif part.startswith("WPos:"):
-            vals = part[5:].split(",")
-            if len(vals) >= 2:
-                wpos = (float(vals[0]), float(vals[1]))
+        try:
+            if part.startswith("WCO:"):
+                vals = part[4:].split(",")
+                if len(vals) >= 2:
+                    wx, wy = float(vals[0]), float(vals[1])
+                    if not (math.isfinite(wx) and math.isfinite(wy)):
+                        return None, last_wco
+                    wco_x, wco_y = wx, wy
+            elif part.startswith("MPos:"):
+                vals = part[5:].split(",")
+                if len(vals) >= 2:
+                    mx, my = float(vals[0]), float(vals[1])
+                    if not (math.isfinite(mx) and math.isfinite(my)):
+                        return None, last_wco
+                    mpos = (mx, my)
+            elif part.startswith("WPos:"):
+                vals = part[5:].split(",")
+                if len(vals) >= 2:
+                    wx, wy = float(vals[0]), float(vals[1])
+                    if not (math.isfinite(wx) and math.isfinite(wy)):
+                        return None, last_wco
+                    wpos = (wx, wy)
+        except ValueError:
+            return None, last_wco
 
     if mpos is not None and wpos is None:
         wpos = (mpos[0] - wco_x, mpos[1] - wco_y)
@@ -189,6 +202,8 @@ class PySerialGrblTransport(GrblTransport):
         if ser is None or not ser.is_open:
             time.sleep(timeout_s)
             return None
+        if ser.timeout != timeout_s:
+            ser.timeout = timeout_s
         raw = ser.readline()
         if not raw:
             return None
@@ -218,7 +233,12 @@ class MockGrblTransport(GrblTransport):
     `\\x18` soft-reset, and `?` status reports (`MPos` + `WCO`).
     """
 
-    def __init__(self, time_scale: float = 1.0, max_planner_depth: int = 16) -> None:
+    def __init__(
+        self,
+        time_scale: float = 1.0,
+        max_planner_depth: int = 16,
+        initial_settings: dict[str, float] | None = None,
+    ) -> None:
         super().__init__()
         if time_scale <= 0.0:
             raise ValueError("time_scale must be > 0.")
@@ -239,7 +259,13 @@ class MockGrblTransport(GrblTransport):
         self._wco_x: float = 0.0
         self._wco_y: float = 0.0
         self._probe_deployed: bool = False
-        self._coils_locked: bool = True
+        self._settings: dict[str, float] = {
+            k: float(v) for k, v in fw_cfg.get_grbl_settings_dict().items()
+        }
+        if initial_settings is not None:
+            for k, v in initial_settings.items():
+                self._settings[str(k)] = float(v)
+        self._coils_locked: bool = int(round(self._settings.get("$1", 255.0))) == 255
         self._last_tick_s: float = time.monotonic()
 
         self.tx_lines: list[str] = []
@@ -268,7 +294,7 @@ class MockGrblTransport(GrblTransport):
             self._wco_x = 0.0
             self._wco_y = 0.0
             self._probe_deployed = False
-            self._coils_locked = True
+            self._coils_locked = int(round(self._settings.get("$1", 255.0))) == 255
             self._last_tick_s = time.monotonic()
             self._rx_queue.append("Grbl 1.1h ['$' for help] (Dry-Run Simulator)")
             self._rx_event.set()
@@ -376,13 +402,32 @@ class MockGrblTransport(GrblTransport):
                     self._rx_event.set()
                     return
 
+                if line == "$$":
+                    for key in sorted(self._settings.keys(), key=lambda k: int(k[1:])):
+                        val = self._settings[key]
+                        if key == "$1":
+                            self._rx_queue.append(f"{key}={int(round(val))}")
+                        else:
+                            self._rx_queue.append(f"{key}={val:.3f}")
+                    self._rx_queue.append("ok")
+                    self._rx_event.set()
+                    return
+
                 if line.startswith("$1="):
                     val = int(float(line.split("=", 1)[1]))
+                    self._settings["$1"] = float(val)
                     if self._active is None and not self._planner:
                         self._coils_locked = val == 255
                     else:
                         self._planner.append(_PlannerItem(kind="D1", lock_val=val))
                         self._state = "Run"
+                    self._rx_queue.append("ok")
+                    self._rx_event.set()
+                    return
+
+                m_set = _RE_SETTING_ASSIGN.match(line)
+                if m_set:
+                    self._settings[m_set.group(1)] = float(m_set.group(2))
                     self._rx_queue.append("ok")
                     self._rx_event.set()
                     return
@@ -502,6 +547,8 @@ class MockGrblTransport(GrblTransport):
                 "probe_deployed": self._probe_deployed,
                 "coils_locked": self._coils_locked,
                 "planner_depth": len(self._planner) + (1 if self._active else 0),
+                "active_kind": self._active.kind if self._active is not None else None,
+                "settings": dict(self._settings),
                 "tx_lines": list(self.tx_lines),
                 "tx_realtime": list(self.tx_realtime),
             }

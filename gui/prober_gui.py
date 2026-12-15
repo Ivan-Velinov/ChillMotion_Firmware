@@ -40,23 +40,21 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-# Ensure repo root is importable when invoked as `python gui/prober_gui.py`
 _REPO_ROOT = Path(__file__).resolve().parent.parent
-if str(_REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT))
 
-from cad_parameters import HOME_TRANSMISSION_ANGLE_DEG
-from firmware import gcode_config as fw_cfg
-from gui.patterns import (
+from chillmotion import config as fw_cfg
+from chillmotion.cad_parameters import HOME_TRANSMISSION_ANGLE_DEG
+from chillmotion.patterns import (
     ALL_PATTERN_NAMES,
     PatternResult,
     PatternType,
     generate_pattern,
     load_waypoints_csv,
+    prepend_home,
     save_waypoints_csv,
     wrap_with_home,
 )
-from gui.presets import (
+from chillmotion.presets import (
     GEAR_RATIO_OPTIONS,
     LAYOUT_PRESETS,
     MICROSTEPPING_OPTIONS,
@@ -64,6 +62,7 @@ from gui.presets import (
     ProberConfig,
     build_controller,
     compute_config_metrics,
+    default_presets,
 )
 from gui.serial_transport import MockGrblTransport, PySerialGrblTransport, list_serial_ports
 from gui.stream_worker import MachineState, QtStreamWorker, TelemetrySnapshot
@@ -72,11 +71,13 @@ from gui.wafer_canvas import WaferCanvas
 # (pill_bg, pill_border, dot_color, text_color)
 _STATE_PILL_STYLES: dict[MachineState, tuple[str, str, str, str]] = {
     MachineState.DISCONNECTED: ("#1e2533", "#334155", "#64748b", "#cbd5e1"),
+    MachineState.CONNECTING: ("#13264d", "#1d4ed8", "#38bdf8", "#dbeafe"),
     MachineState.IDLE: ("#102a1f", "#166534", "#22c55e", "#bbf7d0"),
     MachineState.MOVING: ("#13264d", "#1d4ed8", "#38bdf8", "#dbeafe"),
     MachineState.SETTLING: ("#113033", "#0f766e", "#2dd4bf", "#ccfbf1"),
     MachineState.PROBING: ("#3b240b", "#b45309", "#f59e0b", "#fef3c7"),
     MachineState.PAUSED: ("#2e1647", "#7e22ce", "#c084fc", "#f3e8ff"),
+    MachineState.STOPPING: ("#3b240b", "#d97706", "#fbbf24", "#fef3c7"),
     MachineState.FAULT: ("#451215", "#b91c1c", "#ef4444", "#fee2e2"),
 }
 
@@ -386,7 +387,14 @@ class ProberMainWindow(QMainWindow):
         self.resize(1440, 860)
 
         self.preset_store = PresetStore()
-        self._presets = self.preset_store.load_all()
+        self._preset_load_warning: str | None = None
+        try:
+            self._presets = self.preset_store.load_all()
+        except Exception as exc:
+            self._presets = default_presets()
+            self._preset_load_warning = (
+                f"[WARN] Could not load presets from {self.preset_store.path} ({exc}); using defaults."
+            )
         self.config = ProberConfig()  # Defaults: Dry-Run ON, 1/16 x 1:1 (8.889 steps/deg), Demo 2.0 s
 
         self.worker = QtStreamWorker(config=self.config, parent=self)
@@ -408,6 +416,8 @@ class ProberMainWindow(QMainWindow):
         self._refresh_ports()
         self._on_pattern_changed(self.pattern_combo.currentText())
         self._set_console_expanded(False)
+        if self._preset_load_warning:
+            self._append_log(self._preset_load_warning)
         self._update_telemetry_ui(self._latest_telemetry, force_canvas=True)
 
     # -------------------------------------------------------------------------
@@ -879,7 +889,7 @@ class ProberMainWindow(QMainWindow):
         layout.addWidget(sum_box)
 
         # 5. Preset Save / Load
-        pre_box = QGroupBox("Saved Tuning Presets (gui/presets.json)")
+        pre_box = QGroupBox("Saved Tuning Presets")
         pre_lay = QVBoxLayout(pre_box)
         pre_lay.setSpacing(6)
         self.preset_combo = QComboBox()
@@ -1114,7 +1124,7 @@ class ProberMainWindow(QMainWindow):
             max_speed_deg_min=float(self.speed_spin.value()),
             accel_deg_s2=float(self.accel_spin.value()),
             speed_scale_pct=int(self.scale_spin.value()),
-            step_mm=fw_cfg.STEP_MM,
+            step_mm=float(self.config.step_mm),
             dwell_mode=dmode,
             custom_dwell_s=float(self.custom_dwell_spin.value()),
             settle_time_s=float(self.settle_spin.value()),
@@ -1255,9 +1265,9 @@ class ProberMainWindow(QMainWindow):
         baud = int(self.baud_combo.currentText())
         try:
             self.mock_transport = None
-            self.session.connect(PySerialGrblTransport(port=port, baud=baud))
+            self.session.connect_async(PySerialGrblTransport(port=port, baud=baud))
             self._append_log(
-                "[INFO] Connected to live Arduino Uno. Position arms at switches and click 'Set Home (G92)'."
+                f"[INFO] Connecting to live Arduino Uno on {port} ({baud} baud)..."
             )
         except Exception as exc:
             QMessageBox.critical(self, "Connection Failed", str(exc))
@@ -1339,7 +1349,10 @@ class ProberMainWindow(QMainWindow):
             "CSV Files (*.csv)",
         )
         if path:
-            save_waypoints_csv(path, self._custom_points)
+            try:
+                save_waypoints_csv(path, self._custom_points)
+            except OSError as exc:
+                QMessageBox.warning(self, "CSV Save Failed", str(exc))
 
     def _refresh_pattern_preview(self) -> None:
         pat = generate_pattern(
@@ -1372,16 +1385,17 @@ class ProberMainWindow(QMainWindow):
         if self._current_pattern is None or not self._current_pattern.waypoints:
             raise ValueError("Selected pattern has no reachable pads.")
         ctrl = build_controller(self.config)
-        full_wps = wrap_with_home(self._current_pattern.waypoints, ctrl.chamber_center_y_mm)
+        run_wps = prepend_home(self._current_pattern.waypoints, ctrl.chamber_center_y_mm)
         program = ctrl.plan_trajectory(
-            full_wps,
+            run_wps,
             demo_mode=(self.config.dwell_mode == "demo"),
             include_grbl_settings=True,
             release_at_end=self.config.release_at_end,
             wafer_center_y_mm=self.config.wafer_center_y_mm,
             chamber_center_y_mm=self.config.chamber_center_y_mm,
+            return_to_home=True,
         )
-        return program, len(self._current_pattern.waypoints)
+        return program, program.probed_waypoint_count
 
     def _on_export_gcode(self) -> None:
         try:
@@ -1396,8 +1410,11 @@ class ProberMainWindow(QMainWindow):
             "G-Code (*.gcode *.nc)",
         )
         if path:
-            build_controller(self.config).export_gcode(program, path)
-            self._append_log(f"[EXPORT] Saved {len(program.lines)} lines to {path}")
+            try:
+                build_controller(self.config).export_gcode(program, path)
+                self._append_log(f"[EXPORT] Saved {len(program.lines)} lines to {path}")
+            except OSError as exc:
+                QMessageBox.warning(self, "G-Code Export Failed", str(exc))
 
     def _on_start_clicked(self) -> None:
         if not self._confirm_live_hardware():
@@ -1570,23 +1587,28 @@ class ProberMainWindow(QMainWindow):
             f"color: {fg}; border: none; background: transparent; font-weight: 700; font-size: 9pt;"
         )
 
-        connected = st != MachineState.DISCONNECTED
+        connecting = st == MachineState.CONNECTING
+        connected = st not in (MachineState.DISCONNECTED, MachineState.CONNECTING)
         idle = st == MachineState.IDLE
         streaming = st in (
             MachineState.MOVING,
             MachineState.SETTLING,
             MachineState.PROBING,
             MachineState.PAUSED,
+            MachineState.STOPPING,
         )
         ready_to_move = idle and snap.is_homed and not snap.requires_rehome
 
-        self.connect_btn.setText("Disconnect" if connected else "Connect")
-        self._repolish(self.connect_btn, "" if connected else "connectBtnPrimary")
-        self.dry_run_chk.setEnabled(not connected)
-        self.live_hw_btn.setEnabled(not connected)
-        self.port_combo.setEnabled(not connected)
-        self.refresh_ports_btn.setEnabled(not connected)
-        self.baud_combo.setEnabled(not connected)
+        self.connect_btn.setEnabled(not connecting)
+        self.connect_btn.setText(
+            "Connecting..." if connecting else ("Disconnect" if connected else "Connect")
+        )
+        self._repolish(self.connect_btn, "" if (connected or connecting) else "connectBtnPrimary")
+        self.dry_run_chk.setEnabled(not connected and not connecting)
+        self.live_hw_btn.setEnabled(not connected and not connecting)
+        self.port_combo.setEnabled(not connected and not connecting)
+        self.refresh_ports_btn.setEnabled(not connected and not connecting)
+        self.baud_combo.setEnabled(not connected and not connecting)
 
         self.estop_btn.setEnabled(connected)
         self.clear_fault_btn.setVisible(st == MachineState.FAULT)
@@ -1609,8 +1631,12 @@ class ProberMainWindow(QMainWindow):
         self.pause_btn.setToolTip("Immediately send GRBL feed hold (!)" if self.pause_btn.isEnabled() else "Only available while moving or probing.")
         self.resume_btn.setEnabled(st == MachineState.PAUSED)
         self.resume_btn.setToolTip("Immediately send GRBL cycle start (~)" if self.resume_btn.isEnabled() else "Only available while paused.")
-        self.stop_safely_btn.setEnabled(streaming)
-        self.stop_safely_btn.setToolTip("Retract probe and return safely to home." if streaming else "No active job to stop.")
+        self.stop_safely_btn.setEnabled(streaming and st != MachineState.STOPPING)
+        self.stop_safely_btn.setToolTip(
+            "Stopping safely after current dwell/move..."
+            if st == MachineState.STOPPING
+            else ("Retract probe and return safely to home." if streaming else "No active job to stop.")
+        )
 
         # Homing & Manual controls
         needs_home_highlight = idle and (snap.requires_rehome or not snap.is_homed)
@@ -1627,7 +1653,12 @@ class ProberMainWindow(QMainWindow):
         self.rehome_banner.setVisible(connected and snap.requires_rehome)
 
         self.retract_btn.setEnabled(idle)
-        self.deploy_btn.setEnabled(idle)
+        self.deploy_btn.setEnabled(ready_to_move)
+        self.deploy_btn.setToolTip(
+            "Deploy Z-probe onto current XY location."
+            if ready_to_move
+            else "Connect and Set Home (G92) first before deploying probe."
+        )
         self.jog_btn.setEnabled(ready_to_move)
         if not connected:
             self.jog_btn.setToolTip("Connect and Set Home (G92) first.")
@@ -1653,7 +1684,9 @@ class ProberMainWindow(QMainWindow):
         # Progress bar & readout
         if streaming or not connected or snap.requires_rehome:
             self._just_homed_hint = False
-        if snap.total_pads > 0 and (streaming or len(snap.completed_pads) > 0):
+        if st in (MachineState.STOPPING, MachineState.CONNECTING) and snap.status_message:
+            self.progress_lbl.setText(snap.status_message)
+        elif snap.total_pads > 0 and (streaming or len(snap.completed_pads) > 0):
             done_cnt = len(snap.completed_pads)
             self.progress_bar.setMaximum(snap.total_pads)
             self.progress_bar.setValue(done_cnt)

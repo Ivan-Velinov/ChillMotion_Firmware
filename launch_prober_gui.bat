@@ -35,7 +35,23 @@ if errorlevel 1 (
     )
 )
 
-"%VENV_PY%" gui/prober_gui.py %*
+"%VENV_PY%" -c "import chillmotion" >nul 2>&1
+if errorlevel 1 (
+    echo [ChillMotion] Installing editable chillmotion package ...
+    where uv >nul 2>&1
+    if !errorlevel! equ 0 (
+        uv pip install --python "%VENV_PY%" --no-deps -e .
+    ) else (
+        "%VENV_PY%" -m pip install --no-deps -e .
+    )
+    if errorlevel 1 (
+        echo [ChillMotion] ERROR: Editable package installation failed.
+        pause
+        exit /b 1
+    )
+)
+
+"%VENV_PY%" -m gui.prober_gui %*
 set "EXIT_CODE=%errorlevel%"
 if not "%EXIT_CODE%"=="0" (
     echo [ChillMotion] Application exited with error code %EXIT_CODE%.

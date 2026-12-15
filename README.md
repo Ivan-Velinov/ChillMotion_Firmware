@@ -1,128 +1,66 @@
-# ChillMotion Prober — 5-Bar Linkage G-Code Generator & Visualizer
+# ChillMotion Prober — 5-Bar Parallel Linkage Wafer Prober
 
-A single-file Python tool (`five_bar_prober.py`) for a 5-bar parallel linkage chip prober. Given a list of target `(x, y)` pad coordinates in millimeters, it:
+Desktop control application, GRBL 1.1 G-code trajectory controller, and deterministic physics/kinematics validation suite for the ChillMotion 5-bar parallel linkage 300 mm silicon wafer prober.
 
-1. Solves the **5-bar inverse kinematics (IK)** for the left and right base motor angles.
-2. Checks workspace bounds and **forearm transmission angles** to flag near-singularity poses.
-3. Subdivides each move into straight-line segments and exports a **GRBL-compatible `.gcode` file** (`chip_test.gcode`).
-4. Animates the linkage in **Matplotlib** so you can visually inspect the motion before running on hardware.
-
-![5-Bar Linkage Simulation Preview](linkage_preview.png)
+![ChillMotion 5-Bar Linkage Workspace Preview](docs/assets/linkage_preview.png)
 
 ---
 
-## How the Script Works
+## Architecture (Single Source of Truth)
 
-### 1. Mapping a 5-Bar Linkage to GRBL
-Standard GRBL expects linear `X`/`Y` axes in millimeters, whereas a 5-bar linkage is driven by two rotary base motors. `five_bar_prober.py` bridges this without modifying GRBL:
+All physical CAD dimensions, kinematics, workspace guards, patterns, and GRBL G-code planning live in one canonical package (`chillmotion/`):
 
-- **Degrees as GRBL units:** `X` in G-code represents the left motor angle $\theta_L$ (deg), and `Y` represents the right motor angle $\theta_R$ (deg).
-- **Steps-per-degree calibration:** Configure GRBL `$100` and `$101` using:
-
-  $$\text{steps/deg} = \frac{\text{steps/rev} \times \text{microstepping}}{360^\circ}$$
-
-  For $1.8^\circ$ NEMA 17 motors (`200` steps/rev) at `1/16` microstepping, this is $\frac{200 \times 16}{360} = \mathbf{8.889\text{ steps/deg}}$.
-- **Home pose initialization:** A `G92 X<theta_L0> Y<theta_R0>` command is placed at the top of the generated `.gcode` file so GRBL knows the physical starting angles at `WAYPOINTS[0]`.
-
-### 2. Script Structure (`five_bar_prober.py`)
-- **Configuration (top of file):**
-  - `D`, `L1`, `L2`: Wide motor spacing (`340.0 mm`), crossed lower motor-arm length (`280.0 mm`), and upper forearm length (`200.0 mm`) meeting at the single probe head joint `P`.
-  - `ELBOW_L`, `ELBOW_R`: Elbow bend signs (`-1, +1`) so the motor-driven lower arms cross on stacked Z planes to the opposite elbow bearings while the forearms rise in an inverted `V` to meet at `P`.
-  - `CHAMBER_DIAMETER`, `WAFER_TOP_CLEARANCE_MM`, `CHAMBER_CENTER_Y`, `ARM_CLEARANCE_MM`: Circular chamber size (`500.0 mm`), top clearance (`0.0 mm` so the wafer sits as far up as possible in the chamber), center override, and radial wall clearance.
-  - `WAFER_DIAMETER`, `BASE_TO_WAFER_GAP`: Wafer size (`300.0 mm`) and configurable distance (`21.8 mm`) from the base (`y = 0`) to the closest wafer perimeter.
-  - `PAD_WIDTH_MM`, `PAD_HEIGHT_MM`, `PAD_GAP_MM`: `10.0 mm × 10.0 mm` (`1 cm`) rectangular chip pad grid geometry.
-  - `FEED_DEG_PER_MIN`, `SETTLE_TIME_S`, `PROBE_TIME_S`, `STEP_MM`: Motion speed, dwell times, and linear interpolation step size.
-  - `WAYPOINTS`: Ordered list of `(x, y)` probe coordinates in mm across the wafer (origin `(0, 0)` is halfway between the two motor shafts).
-- **Wafer & Chamber Checks (`generate_wafer_pad_grid`, `get_wafer_edge_waypoints`, `check_chamber_and_collisions`):**
-  - `generate_wafer_pad_grid` lays out all `10 mm × 10 mm` rectangular pads that fit completely inside the `300 mm` wafer (657 pads).
-  - `get_wafer_edge_waypoints` extracts an ordered counter-clockwise loop around all 80 outermost edge chips on the wafer rim for edge-case clipping tests.
-  - `check_chamber_and_collisions` verifies that both motors, both elbows, and the probe tip remain inside the `500 mm` chamber and reports live radial wall clearance.
-- **Inverse Kinematics (`solve_5bar_ik`):**
-  - Solves each 2-link arm independently relative to $M_L = (-D/2, 0)$ and $M_R = (+D/2, 0)$.
-  - Raises a `ValueError` if any target falls outside $[|L_1 - L_2|,\; L_1 + L_2]$, exceeds the chamber boundary, or causes an arm crossing.
-  - Computes the forearm transmission angle $\gamma$ at the probe holder and warns if $\gamma < 30^\circ$ or $\gamma > 150^\circ$.
-- **Trajectory & G-Code (`build_trajectory_and_gcode`):**
-  - Subdivides each segment into steps of at most `STEP_MM` so the probe travels in a straight line in Cartesian space.
-  - Uses `unwrap_deg` to keep motor angles continuous across the $\pm 180^\circ$ branch cut.
-  - Emits `G1` moves followed by `G4` settle/probe dwells and placeholder comments for Z-probe actuation.
-- **Visualizer (`animate_robot`):**
-  - Plots the base, left/right arms, waypoints, home star marker, traced probe path, and a live readout of `(x, y)`, `Theta L`, `Theta R`, and `Forearm Angle`.
+| Directory / File | Responsibility |
+| :--- | :--- |
+| `chillmotion/cad_parameters.py` | Authoritative Autodesk Fusion 360 dimensions & component masses (`D = 310.0 mm`, `L1 = 258.5 mm`, `L2 = 172.0 mm`, `ELBOW_L = -1`, `ELBOW_R = +1`, `WAFER_CENTER_Y = 204.3 mm`, `BASE_TO_WAFER_GAP = 54.3 mm`, home datum `0° / 180°`). Root `cad_parameters.py` is kept as a thin compatibility shim. |
+| `chillmotion/config.py` | Single hardware, chamber (`500 mm`), singularity (`10°–170°`), drive train (`1/16` A4988 × `1:1` direct drive default, `$100=$101=8.889 steps/deg`), motion (`30 deg/s`, `120 deg/s²`), Z-probe (`M3 S0` / `M3 S90`), and dwell/holding-torque (`$1=255`) configuration. |
+| `chillmotion/kinematics.py` | Canonical 5-bar IK, FK, Jacobian, chamber bounds, transmission-angle singularity guard, step/GRBL angle conversion, 657-pad wafer grid, and `±0.5`-step quantization math. |
+| `chillmotion/gcode.py` | `GrblGcodeController` (explicit `return_to_home` and `probe_waypoints` flags, strict `ProbeSafetyError` guard, zero mid-run `$1=` writes) and non-blocking `GrblNonBlockingStreamer`. |
+| `chillmotion/patterns.py` & `presets.py` | Seven probing patterns, CSV import/export, `ProberConfig`, live accuracy/step-rate metrics, and `chillmotion/default_presets.json`. |
+| `gui/` | PySide6 desktop GUI with Dry-Run GRBL 1.1 simulator (`MockGrblTransport`) and live Arduino Uno + CNC Shield v3 streaming (`PySerialGrblTransport`), `$$` settings diffing, and real-time `!` / `~` / `0x18` controls. |
+| `simulation/` | Trapezoidal motion profile simulator, RK4 dwell-drift physics model, G-code safety auditor, dual-version wafer offset comparison, 2D movable-chamber optimizer, and `validate_prober.py`. |
+| `archive/mcu_firmware/` | Archived standalone non-GRBL C++17 MCU firmware prototype (retained for reference; active hardware runs GRBL 1.1). |
+| `docs/` | Operator quickstart ([gui_quickstart.md](docs/gui_quickstart.md)) and engineering trade studies ([wafer_offset_justification.md](docs/wafer_offset_justification.md), [optimal_chamber_layout.md](docs/optimal_chamber_layout.md)). |
 
 ---
 
-## Setup & How to Run
+## Quickstart — Desktop GUI
 
-### Prerequisites
-- Python 3.10+ with `numpy` and `matplotlib`.
+- **Windows:** Double-click `launch_prober_gui.bat` (or run `.\launch_prober_gui.bat`).
+- **macOS:** Double-click `launch_prober_gui.command` (or run `./launch_prober_gui.command`).
 
-If you are using the workspace virtual environment (`.venv`), dependencies are already installed. Otherwise, install them with:
+Both launchers automatically create `.venv`, install `requirements.txt`, perform an editable install (`--no-deps -e .`) if `chillmotion` is not yet installed, and start the GUI in safe **Dry-Run Mode ON** with **`1/16` × `1:1` direct drive (`$100=$101=8.889 steps/deg`)**.
 
-```powershell
-pip install numpy matplotlib
-```
+See [docs/gui_quickstart.md](docs/gui_quickstart.md) for the live Arduino Uno + CNC Shield v3 setup checklist, alignment jig procedure, and E-Stop / re-home safeguards.
 
-### Running the Script
+---
 
-Run with the workspace `.venv` to generate `chip_test.gcode` and open the interactive animation:
+## CLI & Validation Commands
 
-```powershell
-.venv\Scripts\python.exe five_bar_prober.py
-```
+```bash
+# Run all Python unit & safety regression tests
+.venv/bin/python -m unittest discover -s tests -v
 
-### Command-Line Options
+# Run full simulation, dynamics, drift, and GRBL G-code validation suite
+.venv/bin/python simulation/validate_prober.py --no-plots
 
-| Flag | Description | Default |
-| --- | --- | --- |
-| `--mode` | `full` (whole-wafer grid), `edges` (80 outermost edge chips), or `both` | `both` |
-| `-o`, `--output` | Output G-code file path | `chip_test.gcode` |
-| `--save-plot` | Save a PNG snapshot of the linkage and full probe path | `None` |
-| `--save-gif` | Save an animated GIF of the trajectory | `None` |
-| `--no-plot` | Export G-code without opening the animation window | `False` |
+# Generate GRBL G-code from CLI (with dry-run streaming verification)
+.venv/bin/python -m chillmotion.gcode --demo --dry-run -o /tmp/demo_job.gcode
 
-**Examples:**
-
-```powershell
-# Run interactive full-wafer and edge-case animations
-.venv\Scripts\python.exe five_bar_prober.py --mode both
-
-# Run only the 80-chip wafer-edge clipping test
-.venv\Scripts\python.exe five_bar_prober.py --mode edges
-
-# Export G-code, PNG snapshots, and GIF animations headlessly
-.venv\Scripts\python.exe five_bar_prober.py --mode both --no-plot --save-plot linkage_preview.png --save-gif wafer_test.gif
+# Verify desktop GUI offscreen startup & safe defaults
+.venv/bin/python -m gui.prober_gui --check-only
 ```
 
 ---
 
-## GRBL Configuration & Hardware Checklist
+## GRBL 1.1 Hardware Reference (Arduino Uno + CNC Shield v3 + A4988)
 
-Before streaming `chip_test.gcode` to your controller (e.g., via Universal Gcode Sender or `pyserial`), apply these one-time GRBL settings (assuming `1/16` microstepping):
+On live connect, the GUI reads GRBL's current `$$` settings and writes **only mismatched** parameters to minimize ATmega328P EEPROM wear:
 
-| Setting | Value | Purpose |
-| --- | --- | --- |
-| `$1` | `255` | Keep both motors permanently locked so arms do not drift |
-| `$100` | `8.889` | X-axis (Left motor) steps per degree |
-| `$101` | `8.889` | Y-axis (Right motor) steps per degree |
-| `$110`, `$111` | `1200` | Max rate (`1200 deg/min` = `20 deg/s`) |
-| `$120`, `$121` | `30` | Gentle acceleration (`30 deg/s^2`) |
-
-*(For `1/8` microstepping, set `$100=4.444` and `$101=4.444`.)*
-
-**Pre-run checks:**
-1. Verify `ELBOW_L` / `ELBOW_R` in the animation match your physical assembly.
-2. Confirm the forearm transmission angle stays well away from $0^\circ$ or $180^\circ$ (ideally $45^\circ\text{–}135^\circ$).
-3. Confirm positive `X`/`Y` G-code commands rotate both motors counterclockwise; if either spins backward, invert its direction bit in GRBL with `$3`.
-4. Position the physical arms at `WAYPOINTS[0]` before starting the job so `G92` matches reality.
-
----
-
-## Desktop GUI (One-Click Launch & Live GRBL Control)
-
-For interactive wafer probing, speed/timing tuning, JSON presets, live 5-bar arm animation, and direct Arduino Uno GRBL streaming (plus built-in Dry-Run simulation), double-click `launch_prober_gui.bat` or run:
-
-```powershell
-.\launch_prober_gui.bat
-```
-
-- Launches in **Dry-Run Mode ON** and **`1/16` × `1:1` direct drive (`$100=$101=8.889 steps/deg`)** by default for safe benchtop startup.
-- See [docs/gui_quickstart.md](docs/gui_quickstart.md) for the full walkthrough, E-Stop / re-home safeguards, and live COM-port checklist.
+| Setting | Benchtop `1:1` Default | Geared `6:1` Spec (`≤ 0.25 mm`) | Purpose |
+| :--- | ---: | ---: | :--- |
+| `$1` | `255` | `255` | Keep stepper coils permanently energized (zero dwell drift) |
+| `$21` | `0` | `0` | Hard limits OFF (southern wafer pads swing past `0° / 180°` pass-through switches) |
+| `$100`, `$101` | `8.889` | `53.333` | Left / Right motor `steps/deg` at `1/16` microstepping (`200 × 16 × gear / 360`) |
+| `$110`, `$111` | `1800.0` | `1800.0` | Max joint speed (`30.0 deg/s`) |
+| `$120`, `$121` | `120.0` | `120.0` | Smooth joint acceleration (`120.0 deg/s²`) |

@@ -76,6 +76,7 @@ void MotionController::start_homing() {
     set_coils_enabled(true);
     homed_l_ = hw_.read_limit_left();
     homed_r_ = hw_.read_limit_right();
+    homing_steps_taken_ = 0U;
 
     // Stacked base-bar home datum sits at theta_L = 0.0 deg (low angle) and theta_R = 180.0 deg (high angle).
     // Approach switch directions: Left -> negative (-), Right -> positive (+).
@@ -95,7 +96,7 @@ IKResult MotionController::move_to(double x_mm, double y_mm) {
         rejected.error = KinematicsError::ControllerFault;
         return rejected;
     }
-    if (state_ == MotionState::Moving || state_ == MotionState::Homing) {
+    if (is_busy()) {
         IKResult rejected{};
         rejected.error = KinematicsError::ControllerBusy;
         return rejected;
@@ -251,12 +252,18 @@ void MotionController::update_homing() {
     }
     last_step_us_ = now_us;
 
+    if (homing_steps_taken_ >= config::MAX_HOMING_STEPS) {
+        emergency_stop(false);
+        return;
+    }
+
     if (!homed_l_) {
         hw_.pulse_step_left();
     }
     if (!homed_r_) {
         hw_.pulse_step_right();
     }
+    ++homing_steps_taken_;
 }
 
 void MotionController::update_moving() {

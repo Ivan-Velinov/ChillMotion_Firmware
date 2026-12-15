@@ -12,7 +12,7 @@ from matplotlib.patches import Circle
 import numpy as np
 from PySide6.QtCore import Signal
 
-from firmware import gcode_config as fw_cfg
+from chillmotion import config as fw_cfg
 from gui.stream_worker import TelemetrySnapshot
 
 

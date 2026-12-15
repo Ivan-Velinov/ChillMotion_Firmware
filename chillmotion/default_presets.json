@@ -58,7 +58,7 @@
     "post_dwell_hold_s": 0.5,
     "layout_preset": "baseline_204_3",
     "wafer_center_y_mm": 204.3,
-    "chamber_center_y_mm": 104.30000000000001,
+    "chamber_center_y_mm": 104.3,
     "gear_ratio": 6.0,
     "microstepping": 16,
     "release_at_end": false

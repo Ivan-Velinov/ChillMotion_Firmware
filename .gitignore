@@ -1,9 +1,16 @@
-# Python virtual environments & bytecode
+# Python virtual environments, packaging & bytecode
 .venv/
 venv/
 __pycache__/
 *.py[cod]
 *.egg-info/
+build/
+dist/
+
+# Generated G-code, animations & regenerable validation plots
+*.gcode
+*.gif
+simulation/plots/generated/
 
 # Compiled C/C++ test binaries & build artifacts
 *.exe

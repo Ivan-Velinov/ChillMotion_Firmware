@@ -9,8 +9,8 @@ import math
 from pathlib import Path
 from typing import Sequence
 
-from firmware import gcode_config as fw_cfg
-from firmware.gcode_controller import solve_5bar_ik
+from chillmotion import config as cfg
+from chillmotion.kinematics import generate_wafer_pad_grid, solve_ik
 
 
 class PatternType(str, Enum):
@@ -36,43 +36,21 @@ class PatternResult:
     all_grid_pads: tuple[tuple[float, float], ...]
 
 
-def get_wafer_pad_grid(wafer_center_y_mm: float) -> list[tuple[float, float]]:
+def get_wafer_pad_grid(wafer_center_y_mm: float = cfg.WAFER_CENTER_Y_MM) -> list[tuple[float, float]]:
     """Return all 10x10 mm pad centers fitting completely inside the 300 mm wafer."""
-    max_ix = int(math.ceil(fw_cfg.WAFER_RADIUS_MM / fw_cfg.WAFER_PAD_WIDTH_MM))
-    max_iy = int(math.ceil(fw_cfg.WAFER_RADIUS_MM / fw_cfg.WAFER_PAD_HEIGHT_MM))
-    half_w = fw_cfg.WAFER_PAD_WIDTH_MM * 0.5
-    half_h = fw_cfg.WAFER_PAD_HEIGHT_MM * 0.5
-
-    pads: list[tuple[float, float]] = []
-    for iy in range(-max_iy, max_iy + 1):
-        for ix in range(-max_ix, max_ix + 1):
-            cx = fw_cfg.WAFER_CENTER_X_MM + ix * fw_cfg.WAFER_PAD_WIDTH_MM
-            cy = wafer_center_y_mm + iy * fw_cfg.WAFER_PAD_HEIGHT_MM
-            corners = (
-                (cx - half_w, cy - half_h),
-                (cx + half_w, cy - half_h),
-                (cx - half_w, cy + half_h),
-                (cx + half_w, cy + half_h),
-            )
-            if all(
-                math.hypot(px - fw_cfg.WAFER_CENTER_X_MM, py - wafer_center_y_mm)
-                <= fw_cfg.WAFER_RADIUS_MM
-                for px, py in corners
-            ):
-                pads.append((round(cx, 4), round(cy, 4)))
-    return pads
+    return generate_wafer_pad_grid(wafer_center_y_mm=wafer_center_y_mm)
 
 
 def validate_waypoints(
     points: Sequence[tuple[float, float]],
     chamber_center_y_mm: float,
 ) -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
-    """Filter `points` using exact `solve_5bar_ik` reach, chamber, and singularity bounds."""
+    """Filter ``points`` using canonical ``solve_ik`` reach, chamber, and singularity bounds."""
     valid: list[tuple[float, float]] = []
     skipped: list[tuple[float, float]] = []
     for px, py in points:
         try:
-            solve_5bar_ik(float(px), float(py), chamber_center_y_mm=chamber_center_y_mm)
+            solve_ik(float(px), float(py), chamber_center_y_mm=chamber_center_y_mm)
             valid.append((float(px), float(py)))
         except ValueError:
             skipped.append((float(px), float(py)))
@@ -94,18 +72,17 @@ def _serpentine_order(pads: Sequence[tuple[float, float]]) -> list[tuple[float, 
 
 def generate_pattern(
     pattern_name: str,
-    wafer_center_y_mm: float = fw_cfg.WAFER_CENTER_Y_MM,
-    chamber_center_y_mm: float = fw_cfg.CHAMBER_CENTER_Y_MM,
+    wafer_center_y_mm: float = cfg.WAFER_CENTER_Y_MM,
+    chamber_center_y_mm: float = cfg.CHAMBER_CENTER_Y_MM,
     custom_points: Sequence[tuple[float, float]] | None = None,
 ) -> PatternResult:
     """Generate and validate probing pad coordinates for the requested pattern."""
     wy = float(wafer_center_y_mm)
     cy = float(chamber_center_y_mm)
-    grid_pads = get_wafer_pad_grid(wy)
+    grid_pads = generate_wafer_pad_grid(wy)
     grid_set = {(round(x, 3), round(y, 3)) for x, y in grid_pads}
 
     def snap_or_keep(pt: tuple[float, float]) -> tuple[float, float]:
-        # Snap to nearest valid pad center within 5 mm if present
         best = min(
             grid_pads,
             key=lambda g: math.hypot(g[0] - pt[0], g[1] - pt[1]),
@@ -141,13 +118,16 @@ def generate_pattern(
         ]
 
     elif pattern_name == PatternType.CROSSHAIR.value:
-        horiz = [(float(x), wy) for x in range(-140, 141, 10) if (round(float(x), 3), round(wy, 3)) in grid_set]
+        horiz = [
+            (float(x), wy)
+            for x in range(-140, 141, 10)
+            if (round(float(x), 3), round(wy, 3)) in grid_set
+        ]
         vert = [
             (0.0, wy + dy)
             for dy in range(-140, 141, 10)
             if dy != 0 and (0.0, round(wy + dy, 3)) in grid_set
         ]
-        # Reverse vertical so probe smoothly descends from top after center/right
         candidates = horiz + list(reversed(vert))
 
     elif pattern_name == PatternType.CONCENTRIC_RINGS.value:
@@ -159,7 +139,6 @@ def generate_pattern(
                 if abs(math.hypot(px, py - wy) - target_r) <= 5.5
             ]
             ring.sort(key=lambda p: (math.atan2(p[1] - wy, p[0]) + math.pi / 2.0) % (2.0 * math.pi))
-            # Subsample dense rings nicely while covering full 360 deg
             step = 2 if len(ring) > 24 else 1
             candidates.extend(ring[::step])
 
@@ -189,20 +168,40 @@ def generate_pattern(
     )
 
 
-def wrap_with_home(
+def get_home_anchor(
+    chamber_center_y_mm: float = cfg.CHAMBER_CENTER_Y_MM,
+    fallback: tuple[float, float] | None = None,
+) -> tuple[float, float]:
+    """Return CAD home pose if valid in the active chamber, else ``fallback``."""
+    home = cfg.HOME_END_EFFECTOR_IK_XY_MM
+    try:
+        solve_ik(home[0], home[1], chamber_center_y_mm=chamber_center_y_mm)
+        return home
+    except ValueError:
+        if fallback is not None:
+            return (float(fallback[0]), float(fallback[1]))
+        raise
+
+
+def prepend_home(
     waypoints: Sequence[tuple[float, float]],
-    chamber_center_y_mm: float = fw_cfg.CHAMBER_CENTER_Y_MM,
+    chamber_center_y_mm: float = cfg.CHAMBER_CENTER_Y_MM,
 ) -> tuple[tuple[float, float], ...]:
-    """Prepend and append the CAD home pose (validating reachability in active chamber)."""
+    """Return ``(home_anchor, *waypoints)`` for ``plan_trajectory(..., return_to_home=True)``."""
     if not waypoints:
         raise ValueError("Pattern has no reachable waypoints to run.")
-    home = fw_cfg.HOME_END_EFFECTOR_IK_XY_MM
-    try:
-        solve_5bar_ik(home[0], home[1], chamber_center_y_mm=chamber_center_y_mm)
-        anchor = home
-    except ValueError:
-        anchor = waypoints[0]
+    anchor = get_home_anchor(chamber_center_y_mm=chamber_center_y_mm, fallback=waypoints[0])
+    return (anchor, *((float(px), float(py)) for px, py in waypoints))
 
+
+def wrap_with_home(
+    waypoints: Sequence[tuple[float, float]],
+    chamber_center_y_mm: float = cfg.CHAMBER_CENTER_Y_MM,
+) -> tuple[tuple[float, float], ...]:
+    """Prepend and append the CAD home pose (primarily for travel-path visualization)."""
+    if not waypoints:
+        raise ValueError("Pattern has no reachable waypoints to run.")
+    anchor = get_home_anchor(chamber_center_y_mm=chamber_center_y_mm, fallback=waypoints[0])
     seq: list[tuple[float, float]] = [anchor]
     for pt in waypoints:
         if not seq or math.hypot(pt[0] - seq[-1][0], pt[1] - seq[-1][1]) > 1e-6:
@@ -215,7 +214,7 @@ def wrap_with_home(
 
 
 def load_waypoints_csv(path: str | Path) -> list[tuple[float, float]]:
-    """Load `(x_mm, y_mm)` waypoints from a CSV file (with optional header row)."""
+    """Load ``(x_mm, y_mm)`` waypoints from a CSV file (with optional header row)."""
     csv_path = Path(path)
     points: list[tuple[float, float]] = []
     with csv_path.open("r", encoding="utf-8", newline="") as f:
@@ -241,7 +240,7 @@ def load_waypoints_csv(path: str | Path) -> list[tuple[float, float]]:
 
 
 def save_waypoints_csv(path: str | Path, waypoints: Sequence[tuple[float, float]]) -> Path:
-    """Save `(x_mm, y_mm)` waypoints to CSV with `x_mm,y_mm` header."""
+    """Save ``(x_mm, y_mm)`` waypoints to CSV with ``x_mm,y_mm`` header."""
     csv_path = Path(path)
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     with csv_path.open("w", encoding="utf-8", newline="") as f:

@@ -1,7 +1,7 @@
 """ChillMotion Prober desktop GUI package."""
 
-from gui.patterns import ALL_PATTERN_NAMES, PatternResult, PatternType, generate_pattern
-from gui.presets import (
+from chillmotion.patterns import ALL_PATTERN_NAMES, PatternResult, PatternType, generate_pattern
+from chillmotion.presets import (
     LAYOUT_PRESETS,
     ConfigMetrics,
     PresetStore,

@@ -231,12 +231,25 @@ void test_motion_speed_dwell_and_hold(bool demo_mode, std::uint32_t start_us, st
     std::uint64_t dwell_time_us = 0;
     std::uint64_t hold_time_us = 0;
     bool coils_ever_dropped_during_cycle = false;
+    bool rejected_during_settling = false;
+    bool rejected_during_dwelling = false;
+    bool rejected_during_post_hold = false;
 
     const std::uint32_t tick_us = 50U;
     while (ctrl.state() != MotionState::Idle) {
         const MotionState s = ctrl.state();
         if (!hw.motors_enabled || hw.enable_pin_level) {
             coils_ever_dropped_during_cycle = true;
+        }
+        if (s == MotionState::Settling && !rejected_during_settling) {
+            rejected_during_settling =
+                (ctrl.move_to(0.0, config::WAFER_CENTER_Y_MM).error == KinematicsError::ControllerBusy);
+        } else if (s == MotionState::Dwelling && !rejected_during_dwelling) {
+            rejected_during_dwelling =
+                (ctrl.move_to(0.0, config::WAFER_CENTER_Y_MM).error == KinematicsError::ControllerBusy);
+        } else if (s == MotionState::PostDwellHold && !rejected_during_post_hold) {
+            rejected_during_post_hold =
+                (ctrl.move_to(0.0, config::WAFER_CENTER_Y_MM).error == KinematicsError::ControllerBusy);
         }
         hw.advance_us(tick_us);
         ctrl.update();
@@ -263,6 +276,8 @@ void test_motion_speed_dwell_and_hold(bool demo_mode, std::uint32_t start_us, st
 
     check(move_s <= 1.0 && speed_mm_s >= 10.0,
           "10 mm move completes in <= 1.0 s (>= 10 mm/s)");
+    check(rejected_during_settling && rejected_during_dwelling && rejected_during_post_hold,
+          "Rejects overlapping move_to() with ControllerBusy during Settling, Dwelling, and PostDwellHold");
     check(!coils_ever_dropped_during_cycle,
           "Holding torque stayed ON continuously across Moving -> Settling -> Dwelling -> PostDwellHold");
     check(!hw.motors_enabled && hw.enable_pin_level,
@@ -289,6 +304,26 @@ void test_motion_speed_dwell_and_hold(bool demo_mode, std::uint32_t start_us, st
     check(ctrl.state() == MotionState::Idle, "clear_fault() restores Idle state");
 }
 
+void test_homing_runaway_fault() {
+    MockHardware hw;
+    MotionController ctrl(hw);
+    ctrl.begin();
+    ctrl.start_homing();
+    check(ctrl.state() == MotionState::Homing, "Entered Homing state");
+
+    // Advance without ever triggering limit switches; controller must fault at MAX_HOMING_STEPS
+    for (std::uint32_t i = 0; i < config::MAX_HOMING_STEPS + 10U && ctrl.state() == MotionState::Homing; ++i) {
+        hw.advance_us(20000U);
+        ctrl.update();
+    }
+    check(ctrl.state() == MotionState::Fault,
+          "Homing faults cleanly at MAX_HOMING_STEPS if limit switches never trigger");
+    check(hw.step_pulses_l == config::MAX_HOMING_STEPS && hw.step_pulses_r == config::MAX_HOMING_STEPS,
+          "Homing halted at exact MAX_HOMING_STEPS without runaway");
+    check(ctrl.is_holding_torque_active(),
+          "Coils stay energized on homing runaway Fault");
+}
+
 }  // namespace
 
 int main() {
@@ -298,6 +333,7 @@ int main() {
     test_wafer_quantization_accuracy();
     test_motion_speed_dwell_and_hold(true, 0U, 0U);                 // DEMO_MODE (2 s)
     test_motion_speed_dwell_and_hold(false, 0xFFFF0000U, 0xFFFFFF00U);  // OFFICIAL (30 s) + uint32 rollover!
+    test_homing_runaway_fault();
 
     std::cout << "=== Summary: " << (g_failures == 0 ? "ALL PASSED" : "FAILED")
               << " (" << g_failures << " failures) ===\n";

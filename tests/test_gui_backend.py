@@ -9,22 +9,22 @@ import tempfile
 import time
 import unittest
 
-from firmware import gcode_config as fw_cfg
-from gui.patterns import (
+from chillmotion import config as fw_cfg
+from chillmotion.patterns import (
     ALL_PATTERN_NAMES,
     PatternType,
     generate_pattern,
     load_waypoints_csv,
+    prepend_home,
     save_waypoints_csv,
-    wrap_with_home,
 )
-from gui.presets import (
+from chillmotion.presets import (
     PresetStore,
     ProberConfig,
     build_controller,
     compute_config_metrics,
 )
-from gui.serial_transport import MockGrblTransport, parse_grbl_status
+from gui.serial_transport import GrblTransport, MockGrblTransport, parse_grbl_status
 from gui.stream_worker import MachineState, StreamSession
 from simulation.gcode_validator import audit_gcode_program
 
@@ -115,7 +115,7 @@ class TestGcodeValidatorCompliance(unittest.TestCase):
                 wafer_center_y_mm=pcfg.wafer_center_y_mm,
                 chamber_center_y_mm=pcfg.chamber_center_y_mm,
             )
-            wps = wrap_with_home(pat.waypoints, pcfg.chamber_center_y_mm)
+            wps = prepend_home(pat.waypoints, pcfg.chamber_center_y_mm)
             ctrl = build_controller(pcfg)
             prog = ctrl.plan_trajectory(
                 wps,
@@ -124,6 +124,7 @@ class TestGcodeValidatorCompliance(unittest.TestCase):
                 release_at_end=rel_end,
                 wafer_center_y_mm=pcfg.wafer_center_y_mm,
                 chamber_center_y_mm=pcfg.chamber_center_y_mm,
+                return_to_home=True,
             )
             audit = audit_gcode_program(
                 prog,
@@ -148,6 +149,23 @@ class TestGcodeValidatorCompliance(unittest.TestCase):
             self.assertTrue(audit.probe_retract_before_first_g1)
             self.assertTrue(audit.waypoint_probe_sequences_ok)
 
+    def test_return_home_emits_zero_probe_deploy_or_dwell(self) -> None:
+        pcfg = ProberConfig(dwell_mode="official", gear_ratio=1.0)
+        pat = generate_pattern(PatternType.FIVE_POINT_CAL.value)
+        wps = prepend_home(pat.waypoints, pcfg.chamber_center_y_mm)
+        prog = build_controller(pcfg).plan_trajectory(wps, demo_mode=False, return_to_home=True)
+
+        exec_lines = [raw.split(";", 1)[0].strip() for raw in prog.lines if raw.split(";", 1)[0].strip()]
+        deploy_indices = [i for i, c in enumerate(exec_lines) if c == fw_cfg.PROBE_DEPLOY_CMD]
+        g1_indices = [i for i, c in enumerate(exec_lines) if c.startswith("G1 ")]
+        g4_indices = [i for i, c in enumerate(exec_lines) if c.startswith("G4 ")]
+
+        # Exactly 5 probed pads (NOT 6); final return-to-home G1 moves happen AFTER last deploy & dwell
+        self.assertEqual(len(deploy_indices), 5)
+        self.assertEqual(len(prog.waypoint_cmd_ranges), 5)
+        self.assertGreater(g1_indices[-1], deploy_indices[-1])
+        self.assertGreater(g1_indices[-1], g4_indices[-1])
+
 
 class TestDryRunStreamingAndSafety(unittest.TestCase):
     def test_status_parser_mpos_and_wco(self) -> None:
@@ -161,12 +179,189 @@ class TestDryRunStreamingAndSafety(unittest.TestCase):
         assert s2 is not None
         self.assertAlmostEqual(s2.wpos_x, 0.0, places=4)
 
+        # Corrupted / non-finite status reports must never raise ValueError
+        bad1, wco_bad1 = parse_grbl_status("<Idle|MPos:garbled,180.0,0.0>", wco1)
+        self.assertIsNone(bad1)
+        self.assertEqual(wco_bad1, wco1)
+        bad2, wco_bad2 = parse_grbl_status("<Idle|MPos:nan,inf,0.0>", wco1)
+        self.assertIsNone(bad2)
+        self.assertEqual(wco_bad2, wco1)
+
+    def test_query_settings_on_connect_and_write_only_mismatched_eeprom(self) -> None:
+        cfg_bench = ProberConfig(dwell_mode="custom", custom_dwell_s=0.5, settle_time_s=0.05, post_dwell_hold_s=0.05)
+
+        # Case 1: Controller already matches config -> ZERO $k=v EEPROM writes across home, jog, and job!
+        t_match = MockGrblTransport(time_scale=40.0)
+        s_match = StreamSession(config=cfg_bench)
+        s_match.connect(t_match)
+        try:
+            self.assertIn("$$", t_match.snapshot_internal()["tx_lines"])
+            self.assertAlmostEqual(s_match.get_cached_grbl_settings()["$100"], 8.889, places=3)
+            s_match.set_home_g92()
+            s_match.manual_jog_xy(10.0, 204.3)
+            self.assertTrue(_wait_until(lambda: s_match.snapshot().state == MachineState.IDLE, timeout_s=4.0))
+            pat = generate_pattern(PatternType.FIVE_POINT_CAL.value)
+            wps = prepend_home([pat.waypoints[0]], cfg_bench.chamber_center_y_mm)
+            prog = build_controller(cfg_bench).plan_trajectory(wps, demo_mode=False, return_to_home=True)
+            s_match.start_program(prog, total_pads=1)
+            self.assertTrue(_wait_until(lambda: s_match.snapshot().state == MachineState.IDLE, timeout_s=4.0))
+
+            eeprom_writes = [
+                c for c in t_match.snapshot_internal()["tx_lines"] if c.startswith("$") and "=" in c
+            ]
+            self.assertEqual(eeprom_writes, [], f"Unexpected redundant EEPROM writes: {eeprom_writes}")
+        finally:
+            s_match.disconnect()
+
+        # Case 2: Fresh Arduino Uno with default GRBL ($100=$101=250.0, $1=25) -> writes ONLY mismatched settings!
+        t_fresh = MockGrblTransport(
+            time_scale=40.0,
+            initial_settings={"$1": 25.0, "$100": 250.0, "$101": 250.0},
+        )
+        s_fresh = StreamSession(config=cfg_bench)
+        s_fresh.connect(t_fresh)
+        try:
+            s_fresh.set_home_g92()
+            s_fresh.manual_jog_xy(10.0, 204.3)
+            self.assertTrue(_wait_until(lambda: s_fresh.snapshot().state == MachineState.IDLE, timeout_s=4.0))
+            tx = t_fresh.snapshot_internal()["tx_lines"]
+            writes = [c for c in tx if c.startswith("$") and "=" in c]
+            self.assertIn("$1=255", writes)
+            self.assertIn("$100=8.889", writes)
+            self.assertIn("$101=8.889", writes)
+            # $110/$111/$120/$121 already matched -> must NOT be rewritten
+            self.assertFalse(any(c.startswith("$110=") or c.startswith("$120=") for c in writes))
+            # Verify settings were synced BEFORE first G1 jog move
+            first_g1 = next(i for i, c in enumerate(tx) if c.startswith("G1 "))
+            self.assertLess(tx.index("$100=8.889"), first_g1)
+        finally:
+            s_fresh.disconnect()
+
+    def test_stop_safely_during_30s_dwell_surfaces_message_and_allows_estop_override(self) -> None:
+        cfg_off = ProberConfig(dwell_mode="official", settle_time_s=0.05, post_dwell_hold_s=0.05)
+        pat = generate_pattern(PatternType.FIVE_POINT_CAL.value)
+        wps = prepend_home(pat.waypoints[:2], cfg_off.chamber_center_y_mm)
+        prog = build_controller(cfg_off).plan_trajectory(wps, demo_mode=False, return_to_home=True)
+
+        # Real-time 1.0x scale: 30 s G4 dwell cannot be interrupted by GRBL without E-STOP
+        transport = MockGrblTransport(time_scale=1.0)
+        session = StreamSession(config=cfg_off)
+        session.connect(transport)
+        try:
+            session.set_home_g92()
+            session.start_program(prog, total_pads=2)
+            self.assertTrue(
+                _wait_until(lambda: session.snapshot().state == MachineState.PROBING, timeout_s=5.0)
+            )
+            session.stop_safely()
+            snap = session.snapshot()
+            self.assertEqual(snap.state, MachineState.STOPPING)
+            self.assertEqual(snap.status_message, StreamSession.STOPPING_DWELL_MSG)
+
+            # E-STOP must still override STOPPING immediately (< 0.25 s) during the 30 s dwell
+            t0 = time.monotonic()
+            session.emergency_stop()
+            self.assertLess(time.monotonic() - t0, 0.25)
+            self.assertEqual(session.snapshot().state, MachineState.FAULT)
+            self.assertTrue(session.snapshot().requires_rehome)
+        finally:
+            session.disconnect()
+
+        # Verify Stop Safely during dwell completes cleanly once dwell expires (fast-forwarded)
+        t_fast = MockGrblTransport(time_scale=15.0)
+        s_fast = StreamSession(config=cfg_off)
+        s_fast.connect(t_fast)
+        try:
+            s_fast.set_home_g92()
+            s_fast.start_program(prog, total_pads=2)
+            self.assertTrue(
+                _wait_until(lambda: s_fast.snapshot().state == MachineState.PROBING, timeout_s=4.0)
+            )
+            s_fast.stop_safely()
+            self.assertEqual(s_fast.snapshot().state, MachineState.STOPPING)
+            self.assertTrue(
+                _wait_until(lambda: s_fast.snapshot().state == MachineState.IDLE, timeout_s=6.0)
+            )
+            self.assertFalse(s_fast.snapshot().probe_deployed)
+            # Only pad 1 was probed before safe return home (pad 2 aborted)
+            self.assertLess(len(s_fast.snapshot().completed_pads), 2)
+        finally:
+            s_fast.disconnect()
+
+    def test_unhomed_deploy_blocked_and_raw_console_deploy_synced_before_jog(self) -> None:
+        transport = MockGrblTransport(time_scale=40.0)
+        session = StreamSession()
+        session.connect(transport)
+        try:
+            # Unhomed deploy must be rejected
+            with self.assertRaises(RuntimeError):
+                session.manual_probe_deploy()
+
+            session.set_home_g92()
+            # Deploy via raw console -> session state must mirror it AND manual jog must retract before G1
+            session.send_raw_command(fw_cfg.PROBE_DEPLOY_CMD)
+            self.assertTrue(session.snapshot().probe_deployed)
+            session.manual_jog_xy(15.0, 204.3)
+            self.assertTrue(_wait_until(lambda: session.snapshot().state == MachineState.IDLE, timeout_s=4.0))
+            tx = transport.snapshot_internal()["tx_lines"]
+            deploy_idx = tx.index(fw_cfg.PROBE_DEPLOY_CMD)
+            retract_idx = tx.index(fw_cfg.PROBE_RETRACT_CMD, deploy_idx + 1)
+            first_g1 = next(i for i, c in enumerate(tx) if c.startswith("G1 "))
+            self.assertLess(retract_idx, first_g1)
+        finally:
+            session.disconnect()
+
+    def test_serial_disconnect_transitions_cleanly_to_fault(self) -> None:
+        class _DroppingTransport(GrblTransport):
+            def __init__(self) -> None:
+                super().__init__()
+                self._open = False
+                self._dropped = False
+
+            @property
+            def is_open(self) -> bool:
+                return self._open
+
+            def open(self) -> None:
+                self._open = True
+
+            def close(self) -> None:
+                self._open = False
+
+            def write_line(self, cmd: str) -> None:
+                if self._dropped:
+                    raise OSError("USB serial cable unplugged")
+
+            def write_realtime(self, rt_byte: bytes) -> None:
+                if self._dropped:
+                    raise OSError("USB serial cable unplugged")
+
+            def read_line(self, timeout_s: float = 0.02) -> str | None:
+                if self._dropped:
+                    raise OSError("USB serial cable unplugged")
+                time.sleep(timeout_s)
+                return None
+
+        drop_t = _DroppingTransport()
+        errors: list[str] = []
+        session = StreamSession(on_error=errors.append)
+        session.connect(drop_t)
+        try:
+            drop_t._dropped = True
+            self.assertTrue(
+                _wait_until(lambda: session.snapshot().state == MachineState.FAULT, timeout_s=2.0)
+            )
+            self.assertTrue(session.snapshot().requires_rehome)
+            self.assertEqual(len(errors), 1)
+        finally:
+            session.disconnect()
+
     def test_lifecycle_pause_resume_and_raw_console_lock(self) -> None:
         cfg_fast = ProberConfig(dwell_mode="custom", custom_dwell_s=1.0, settle_time_s=0.1, post_dwell_hold_s=0.1)
         pat = generate_pattern(PatternType.FIVE_POINT_CAL.value)
-        wps = wrap_with_home(pat.waypoints[:2], cfg_fast.chamber_center_y_mm)
+        wps = prepend_home(pat.waypoints[:2], cfg_fast.chamber_center_y_mm)
         ctrl = build_controller(cfg_fast)
-        prog = ctrl.plan_trajectory(wps, demo_mode=False)
+        prog = ctrl.plan_trajectory(wps, demo_mode=False, return_to_home=True)
 
         transport = MockGrblTransport(time_scale=25.0)
         session = StreamSession(config=cfg_fast)
@@ -210,9 +405,9 @@ class TestDryRunStreamingAndSafety(unittest.TestCase):
     def test_immediate_estop_mid_30s_dwell_and_rehome_guard(self) -> None:
         cfg_off = ProberConfig(dwell_mode="official", settle_time_s=0.05, post_dwell_hold_s=0.05)
         pat = generate_pattern(PatternType.FIVE_POINT_CAL.value)
-        wps = wrap_with_home([pat.waypoints[0]], cfg_off.chamber_center_y_mm)
+        wps = prepend_home([pat.waypoints[0]], cfg_off.chamber_center_y_mm)
         ctrl = build_controller(cfg_off)
-        prog = ctrl.plan_trajectory(wps, demo_mode=False)
+        prog = ctrl.plan_trajectory(wps, demo_mode=False, return_to_home=True)
 
         # Real-time 1.0x scale so G4 P30.00 takes 30 real seconds if not interrupted!
         transport = MockGrblTransport(time_scale=1.0)
@@ -271,8 +466,8 @@ class TestDryRunStreamingAndSafety(unittest.TestCase):
 
             # Now test Stop Safely mid-job
             pat = generate_pattern(PatternType.DEMO_SHOWCASE.value)
-            wps = wrap_with_home(pat.waypoints, cfg_fast.chamber_center_y_mm)
-            prog = build_controller(cfg_fast).plan_trajectory(wps, demo_mode=False)
+            wps = prepend_home(pat.waypoints, cfg_fast.chamber_center_y_mm)
+            prog = build_controller(cfg_fast).plan_trajectory(wps, demo_mode=False, return_to_home=True)
             session.start_program(prog, total_pads=len(pat.waypoints))
             self.assertTrue(_wait_until(lambda: session.snapshot().state in (MachineState.MOVING, MachineState.PROBING), timeout_s=3.0))
             session.stop_safely()
@@ -368,9 +563,11 @@ class TestOffscreenQtWindow(unittest.TestCase):
             app.processEvents()
             self.assertTrue(win.set_home_btn.isEnabled())
             self.assertFalse(win.start_btn.isEnabled())  # Must Set Home (G92) first!
+            self.assertFalse(win.deploy_btn.isEnabled())  # Must Set Home (G92) before deploying probe!
             win._on_set_home_clicked()
             app.processEvents()
             self.assertTrue(win.start_btn.isEnabled())
+            self.assertTrue(win.deploy_btn.isEnabled())
             self.assertEqual(win.telem_home_lbl.text(), "HOMED (G92)")
             self.assertEqual(win.telem_coils_lbl.text(), "LOCKED ($1=255)")
             self.assertIn("remove alignment jig", win.progress_lbl.text().lower())
