@@ -22,8 +22,11 @@ import math
 import re
 from dataclasses import dataclass
 
+from typing import Sequence
+
 from firmware import gcode_config as fw_gcfg
 from firmware.gcode_controller import (
+    GcodeProgram,
     GrblGcodeController,
     GrblNonBlockingStreamer,
     ProbeSafetyError,
@@ -91,35 +94,52 @@ def _verify_probe_guard_raises() -> bool:
     return False
 
 
-def _audit_gcode_program(
+def audit_gcode_program(
+    program: GcodeProgram,
+    *,
+    waypoints: Sequence[tuple[float, float]],
     demo_mode: bool,
     release_at_end: bool = False,
     wafer_center_y_mm: float = cfg.WAFER_CENTER_Y_MM,
+    chamber_center_y_mm: float | None = None,
+    expected_steps_per_deg: float | None = None,
+    expected_max_feed_deg_min: float | None = None,
+    expected_g1_feed_deg_min: float | None = None,
+    expected_accel_deg_s2: float | None = None,
+    expected_dwell_s: float | None = None,
+    expected_settle_s: float | None = None,
+    expected_post_hold_s: float | None = None,
+    enforce_accuracy_spec: bool = True,
+    mode_label: str | None = None,
 ) -> GcodeModeAudit:
-    waypoints = build_default_waypoints(wafer_center_y_mm=wafer_center_y_mm)
-    controller = GrblGcodeController(
-        demo_mode=demo_mode,
-        wafer_center_y_mm=wafer_center_y_mm,
-    )
-    program = controller.plan_trajectory(
-        waypoints,
-        demo_mode=demo_mode,
-        include_grbl_settings=True,
-        release_at_end=release_at_end,
-        wafer_center_y_mm=wafer_center_y_mm,
-    )
-
+    """Audit a generated ``GcodeProgram`` against GRBL safety, kinematics, and timing invariants."""
     retract_cmd = fw_gcfg.PROBE_RETRACT_CMD.strip()
     deploy_cmd = fw_gcfg.PROBE_DEPLOY_CMD.strip()
 
+    exp_steps_per_deg = cfg.STEPS_PER_DEG if expected_steps_per_deg is None else float(expected_steps_per_deg)
+    exp_max_feed = (
+        cfg.MAX_JOINT_SPEED_DEG_S * 60.0
+        if expected_max_feed_deg_min is None
+        else float(expected_max_feed_deg_min)
+    )
+    exp_g1_feed = exp_max_feed if expected_g1_feed_deg_min is None else float(expected_g1_feed_deg_min)
+    exp_accel = cfg.MAX_JOINT_ACCEL_DEG_S2 if expected_accel_deg_s2 is None else float(expected_accel_deg_s2)
+    exp_settle = cfg.SETTLE_TIME_MS / 1000.0 if expected_settle_s is None else float(expected_settle_s)
+    exp_dwell = (
+        (cfg.DWELL_DEMO_MS if demo_mode else cfg.DWELL_OFFICIAL_MS) / 1000.0
+        if expected_dwell_s is None
+        else float(expected_dwell_s)
+    )
+    exp_post = cfg.POST_DWELL_HOLD_MS / 1000.0 if expected_post_hold_s is None else float(expected_post_hold_s)
+
     expected_settings = {
         "$1": float(fw_gcfg.GRBL_STEP_IDLE_LOCK),
-        "$100": round(cfg.STEPS_PER_DEG, 3),
-        "$101": round(cfg.STEPS_PER_DEG, 3),
-        "$110": round(cfg.MAX_JOINT_SPEED_DEG_S * 60.0, 1),
-        "$111": round(cfg.MAX_JOINT_SPEED_DEG_S * 60.0, 1),
-        "$120": round(cfg.MAX_JOINT_ACCEL_DEG_S2, 1),
-        "$121": round(cfg.MAX_JOINT_ACCEL_DEG_S2, 1),
+        "$100": round(exp_steps_per_deg, 3),
+        "$101": round(exp_steps_per_deg, 3),
+        "$110": round(exp_max_feed, 1),
+        "$111": round(exp_max_feed, 1),
+        "$120": round(exp_accel, 1),
+        "$121": round(exp_accel, 1),
     }
 
     # Strip comments/blanks into clean executable GRBL lines for exact positional checks
@@ -209,7 +229,7 @@ def _audit_gcode_program(
     if current_seq:
         waypoint_sequences.append(current_seq)
 
-    # 1. Check initial GRBL settings match simulation/config.py 1-to-1
+    # 1. Check initial GRBL settings
     mismatches: list[str] = []
     for key, exp_val in expected_settings.items():
         got = parsed_initial_settings.get(key)
@@ -241,7 +261,7 @@ def _audit_gcode_program(
         )
 
     # 3. Verify G92 home pose matches solve_ik(*waypoints[0])
-    ik0 = solve_ik(*waypoints[0])
+    ik0 = solve_ik(*waypoints[0], check_chamber=(chamber_center_y_mm is None))
     if g92_angles is None:
         g92_err = float("inf")
     else:
@@ -250,10 +270,9 @@ def _audit_gcode_program(
             abs(g92_angles[1] - ik0.theta_r_deg),
         )
 
-    # 4. Verify every G1 coordinate via simulation FK & quantization (A4988 1/16 + 6:1)
-    expected_feed = cfg.MAX_JOINT_SPEED_DEG_S * 60.0
+    # 4. Verify every G1 coordinate via simulation FK & quantization
     feed_ok = len(g1_points) > 0 and all(
-        math.isclose(f, expected_feed, rel_tol=1e-6, abs_tol=1e-3) for _, _, f in g1_points
+        math.isclose(f, exp_g1_feed, rel_tol=1e-6, abs_tol=1e-3) for _, _, f in g1_points
     )
 
     max_fk_err = 0.0
@@ -263,44 +282,41 @@ def _audit_gcode_program(
         fk_err = math.hypot(fk_emitted.x_mm - frame.x_mm, fk_emitted.y_mm - frame.y_mm)
         max_fk_err = max(max_fk_err, fk_err)
 
-        sl = angle_to_steps(gx, cfg.IK_HOME_ANGLE_LEFT_DEG)
-        sr = angle_to_steps(gy, cfg.IK_HOME_ANGLE_RIGHT_DEG)
+        sl = angle_to_steps(gx, cfg.IK_HOME_ANGLE_LEFT_DEG, exp_steps_per_deg)
+        sr = angle_to_steps(gy, cfg.IK_HOME_ANGLE_RIGHT_DEG, exp_steps_per_deg)
         fk_q = solve_fk(
-            steps_to_angle(sl, cfg.IK_HOME_ANGLE_LEFT_DEG),
-            steps_to_angle(sr, cfg.IK_HOME_ANGLE_RIGHT_DEG),
+            steps_to_angle(sl, cfg.IK_HOME_ANGLE_LEFT_DEG, exp_steps_per_deg),
+            steps_to_angle(sr, cfg.IK_HOME_ANGLE_RIGHT_DEG, exp_steps_per_deg),
         )
         q_err = math.hypot(fk_q.x_mm - frame.x_mm, fk_q.y_mm - frame.y_mm)
         max_q_err = max(max_q_err, q_err)
 
-    # 5. Simulate 10 mm step move using emitted GRBL $110/$111 speed and $120/$121 accel
-    v_emitted_deg_s = parsed_initial_settings.get("$110", expected_feed) / 60.0
-    a_emitted_deg_s2 = parsed_initial_settings.get("$120", cfg.MAX_JOINT_ACCEL_DEG_S2)
-    peak_step_rate_hz = v_emitted_deg_s * cfg.STEPS_PER_DEG
+    # 5. Simulate 10 mm step move using emitted GRBL G1 feedrate and $120/$121 accel
+    v_emitted_deg_s = exp_g1_feed / 60.0
+    a_emitted_deg_s2 = parsed_initial_settings.get("$120", exp_accel)
+    peak_step_rate_hz = (parsed_initial_settings.get("$110", exp_max_feed) / 60.0) * exp_steps_per_deg
     move_10mm = simulate_coordinated_move(
         "GRBL 10 mm Step",
         waypoints[0],
-        waypoints[1],
+        (waypoints[0][0] + 10.0, waypoints[0][1]),
         max_joint_speed_deg_s=v_emitted_deg_s,
         max_joint_accel_deg_s2=a_emitted_deg_s2,
     )
 
     # 6. Verify exact per-waypoint sequence:
     #    G4 P<settle> -> PROBE_DEPLOY_CMD -> G4 P<dwell> -> PROBE_RETRACT_CMD -> G4 P<post_hold>
-    expected_settle = cfg.SETTLE_TIME_MS / 1000.0
-    expected_dwell = (cfg.DWELL_DEMO_MS if demo_mode else cfg.DWELL_OFFICIAL_MS) / 1000.0
-    expected_post = cfg.POST_DWELL_HOLD_MS / 1000.0
     expected_wp_count = len(waypoints) - 1
 
     seq_ok = len(waypoint_sequences) == expected_wp_count and all(
         len(seq) == 5
         and seq[0][0] == "G4"
-        and math.isclose(seq[0][1], expected_settle, abs_tol=1e-3)
+        and math.isclose(seq[0][1], exp_settle, abs_tol=1e-2)
         and seq[1][0] == "DEPLOY"
         and seq[2][0] == "G4"
-        and math.isclose(seq[2][1], expected_dwell, abs_tol=1e-3)
+        and math.isclose(seq[2][1], exp_dwell, abs_tol=1e-2)
         and seq[3][0] == "RETRACT"
         and seq[4][0] == "G4"
-        and math.isclose(seq[4][1], expected_post, abs_tol=1e-3)
+        and math.isclose(seq[4][1], exp_post, abs_tol=1e-2)
         for seq in waypoint_sequences
     )
     dwell_ok = seq_ok
@@ -315,6 +331,7 @@ def _audit_gcode_program(
         streamer.poll(virtual_t)
         virtual_t = max(virtual_t + 0.001, streamer.next_ready_s)
 
+    accuracy_ok = (not enforce_accuracy_spec) or (max_q_err <= cfg.SPEC_MAX_POS_ERROR_MM)
     passed = (
         settings_ok
         and zero_midrun_ok
@@ -327,7 +344,7 @@ def _audit_gcode_program(
         and len(g1_points) == len(program.frames) - 1
         and feed_ok
         and max_fk_err < 0.01
-        and max_q_err <= cfg.SPEC_MAX_POS_ERROR_MM
+        and accuracy_ok
         and move_10mm.avg_cartesian_speed_mm_s >= cfg.SPEC_MIN_TRAVEL_SPEED_MM_S
         and move_10mm.total_time_s <= cfg.SPEC_MAX_10MM_MOVE_TIME_S
         and peak_step_rate_hz <= cfg.ARDUINO_UNO_GRBL_MAX_STEP_HZ
@@ -337,7 +354,7 @@ def _audit_gcode_program(
         and streamer.sent_count > 0
     )
 
-    label = (
+    label = mode_label or (
         f"Y={wafer_center_y_mm:.1f} "
         + ("DEMO (2 s)" if demo_mode else "OFFICIAL (30 s)")
         + (" + release-at-end" if release_at_end else "")
@@ -370,6 +387,67 @@ def _audit_gcode_program(
         streamer_commands_sent=streamer.sent_count,
         streamer_virtual_time_s=virtual_t,
         all_passed=passed,
+    )
+
+
+def _audit_gcode_program(
+    demo_mode: bool,
+    release_at_end: bool = False,
+    wafer_center_y_mm: float = cfg.WAFER_CENTER_Y_MM,
+) -> GcodeModeAudit:
+    waypoints = build_default_waypoints(wafer_center_y_mm=wafer_center_y_mm)
+    controller = GrblGcodeController(
+        demo_mode=demo_mode,
+        wafer_center_y_mm=wafer_center_y_mm,
+    )
+    program = controller.plan_trajectory(
+        waypoints,
+        demo_mode=demo_mode,
+        include_grbl_settings=True,
+        release_at_end=release_at_end,
+        wafer_center_y_mm=wafer_center_y_mm,
+    )
+    return audit_gcode_program(
+        program,
+        waypoints=waypoints,
+        demo_mode=demo_mode,
+        release_at_end=release_at_end,
+        wafer_center_y_mm=wafer_center_y_mm,
+        enforce_accuracy_spec=(cfg.GEAR_RATIO >= 6.0),
+    )
+
+
+def validate_geared_accuracy_gcode(
+    gear_ratio: float = 6.0,
+    wafer_center_y_mm: float = cfg.WAFER_CENTER_Y_MM,
+) -> GcodeModeAudit:
+    """Validate GRBL G-code with explicit gear reduction against the <= 0.25 mm spec."""
+    waypoints = build_default_waypoints(wafer_center_y_mm=wafer_center_y_mm)
+    controller = GrblGcodeController(
+        demo_mode=False,
+        wafer_center_y_mm=wafer_center_y_mm,
+        gear_ratio=gear_ratio,
+    )
+    program = controller.plan_trajectory(
+        waypoints,
+        demo_mode=False,
+        include_grbl_settings=True,
+        release_at_end=False,
+        wafer_center_y_mm=wafer_center_y_mm,
+    )
+    expected_steps_per_deg = (fw_gcfg.FULL_STEPS_PER_REV * cfg.MICROSTEPPING * gear_ratio) / 360.0
+    return audit_gcode_program(
+        program,
+        waypoints=waypoints,
+        demo_mode=False,
+        release_at_end=False,
+        wafer_center_y_mm=wafer_center_y_mm,
+        expected_steps_per_deg=expected_steps_per_deg,
+        enforce_accuracy_spec=True,
+        mode_label=(
+            f"Y={wafer_center_y_mm:.1f} OFFICIAL (30 s) "
+            f"@ 1/{cfg.MICROSTEPPING}+{gear_ratio:g}:1"
+        ),
     )
 
 

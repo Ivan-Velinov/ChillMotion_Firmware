@@ -77,7 +77,7 @@ void MotionController::start_homing() {
     homed_l_ = hw_.read_limit_left();
     homed_r_ = hw_.read_limit_right();
 
-    // Home switches sit at theta_L = 13.8 deg (low angle) and theta_R = 166.2 deg (high angle).
+    // Stacked base-bar home datum sits at theta_L = 0.0 deg (low angle) and theta_R = 180.0 deg (high angle).
     // Approach switch directions: Left -> negative (-), Right -> positive (+).
     hw_.set_dir_left(false);
     hw_.set_dir_right(true);

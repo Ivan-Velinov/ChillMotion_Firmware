@@ -113,3 +113,16 @@ Before streaming `chip_test.gcode` to your controller (e.g., via Universal Gcode
 2. Confirm the forearm transmission angle stays well away from $0^\circ$ or $180^\circ$ (ideally $45^\circ\text{–}135^\circ$).
 3. Confirm positive `X`/`Y` G-code commands rotate both motors counterclockwise; if either spins backward, invert its direction bit in GRBL with `$3`.
 4. Position the physical arms at `WAYPOINTS[0]` before starting the job so `G92` matches reality.
+
+---
+
+## Desktop GUI (One-Click Launch & Live GRBL Control)
+
+For interactive wafer probing, speed/timing tuning, JSON presets, live 5-bar arm animation, and direct Arduino Uno GRBL streaming (plus built-in Dry-Run simulation), double-click `launch_prober_gui.bat` or run:
+
+```powershell
+.\launch_prober_gui.bat
+```
+
+- Launches in **Dry-Run Mode ON** and **`1/16` × `1:1` direct drive (`$100=$101=8.889 steps/deg`)** by default for safe benchtop startup.
+- See [docs/gui_quickstart.md](docs/gui_quickstart.md) for the full walkthrough, E-Stop / re-home safeguards, and live COM-port checklist.

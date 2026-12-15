@@ -44,10 +44,10 @@ CHAMBER_RADIUS_MM: float = CHAMBER_DIAMETER_MM / 2.0          # 250.0 mm
 CHAMBER_CENTER_X_MM: float = 0.0
 CHAMBER_CENTER_Y_MM: float = WAFER_CENTER_Y_MM + WAFER_RADIUS_MM - CHAMBER_RADIUS_MM  # 104.3 mm
 
-IK_HOME_ANGLE_LEFT_DEG: float = cad.IK_HOME_ANGLE_LEFT_DEG    # 13.8 deg
-IK_HOME_ANGLE_RIGHT_DEG: float = cad.IK_HOME_ANGLE_RIGHT_DEG  # 166.2 deg
+IK_HOME_ANGLE_LEFT_DEG: float = cad.IK_HOME_ANGLE_LEFT_DEG    # 0.0 deg
+IK_HOME_ANGLE_RIGHT_DEG: float = cad.IK_HOME_ANGLE_RIGHT_DEG  # 180.0 deg
 HOME_END_EFFECTOR_X_MM: float = cad.HOME_END_EFFECTOR_IK_XY_MM[0]  # 0.0 mm
-HOME_END_EFFECTOR_Y_MM: float = cad.HOME_END_EFFECTOR_IK_XY_MM[1]  # 204.3517 mm
+HOME_END_EFFECTOR_Y_MM: float = cad.HOME_END_EFFECTOR_IK_XY_MM[1]  # 137.3745 mm
 
 # Calibration hooks (default 0.0 for ideal rigid assembly; match firmware/config.h)
 HOME_OFFSET_L_DEG: float = 0.0
@@ -168,6 +168,9 @@ def check_firmware_config_sync(
         "D_MM": D_MM,
         "L1_MM": L1_MM,
         "L2_MM": L2_MM,
+        "IK_HOME_ANGLE_LEFT_DEG": IK_HOME_ANGLE_LEFT_DEG,
+        "IK_HOME_ANGLE_RIGHT_DEG": IK_HOME_ANGLE_RIGHT_DEG,
+        "HOME_END_EFFECTOR_Y_MM": HOME_END_EFFECTOR_Y_MM,
         "MICROSTEPPING": float(MICROSTEPPING),
         "GEAR_RATIO": GEAR_RATIO,
         "FULL_STEPS_PER_REV": float(FULL_STEPS_PER_REV),

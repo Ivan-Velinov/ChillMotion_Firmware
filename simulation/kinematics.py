@@ -396,7 +396,7 @@ def representative_wafer_targets() -> list[tuple[str, float, float]]:
     wx = cfg.WAFER_CENTER_X_MM
     wy = cfg.WAFER_CENTER_Y_MM
     return [
-        ("Home (CAD switch pose)", cfg.HOME_END_EFFECTOR_X_MM, cfg.HOME_END_EFFECTOR_Y_MM),
+        ("Home (stacked base datum)", cfg.HOME_END_EFFECTOR_X_MM, cfg.HOME_END_EFFECTOR_Y_MM),
         ("Wafer Center", wx, wy),
         ("10 mm Step (+X from Center)", wx + 10.0, wy),
         ("10 mm Step (+Y from Center)", wx, wy + 10.0),

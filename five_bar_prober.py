@@ -93,7 +93,7 @@ GAMMA_MAX_DEG = 150.0
 
 # Target (x, y) chip pad coordinates in mm (aligned to 10 mm pad centers across the whole wafer)
 WAYPOINTS = [
-    HOME_END_EFFECTOR_IK_XY_MM,       # Start / Home (0.0, 204.3517 mm; exact CAD homing-switch pose)
+    HOME_END_EFFECTOR_IK_XY_MM,       # Start / Home (0.0, 137.3745 mm; stacked base-bar datum)
     (-80.0, WAFER_CENTER_Y - 110.0),  # Row 1: Bottom-left edge
     (0.0, WAFER_CENTER_Y - 140.0),    # Row 1: Bottom-center edge
     (80.0, WAFER_CENTER_Y - 110.0),   # Row 1: Bottom-right edge
@@ -114,7 +114,7 @@ WAYPOINTS = [
     (-70.0, WAFER_CENTER_Y + 120.0),  # Row 5: Top-left edge
     (0.0, WAFER_CENTER_Y + 140.0),    # Row 5: Top-center edge
     (70.0, WAFER_CENTER_Y + 120.0),   # Row 5: Top-right edge
-    HOME_END_EFFECTOR_IK_XY_MM,       # Return to Home (0.0, 204.3517 mm; exact CAD homing-switch pose)
+    HOME_END_EFFECTOR_IK_XY_MM,       # Return to Home (0.0, 137.3745 mm; stacked base-bar datum)
 ]
 
 

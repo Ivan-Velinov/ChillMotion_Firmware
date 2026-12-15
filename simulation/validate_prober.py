@@ -26,7 +26,10 @@ import numpy as np
 from simulation import config as cfg
 from simulation.drift_model import DriftSimulationResult, simulate_dwell_drift
 from simulation.dual_version_compare import run_dual_version_comparison
-from simulation.gcode_validator import validate_firmware_gcode_controller
+from simulation.gcode_validator import (
+    validate_firmware_gcode_controller,
+    validate_geared_accuracy_gcode,
+)
 from simulation.kinematics import (
     GearRatioStudyRow,
     QuantizationSample,
@@ -350,7 +353,10 @@ def _save_drift_plot(
 def run_validation(save_plots: bool = True) -> bool:
     """Execute all validation checks, print report, optionally save plots, return pass bool."""
     print("=" * 92)
-    print("CHILLMOTION PROBER — 5-BAR LINKAGE SIMULATION & VALIDATION REPORT (A4988 1/16 + 6:1 GEAR)")
+    print(
+        f"CHILLMOTION PROBER — 5-BAR LINKAGE SIMULATION & VALIDATION REPORT "
+        f"(A4988 1/{cfg.MICROSTEPPING} + {cfg.GEAR_RATIO:g}:1)"
+    )
     print("=" * 92)
     print(
         f"Kinematics: D={cfg.D_MM:.1f} mm, L1={cfg.L1_MM:.1f} mm, L2={cfg.L2_MM:.1f} mm, "
@@ -382,9 +388,12 @@ def run_validation(save_plots: bool = True) -> bool:
         print("Firmware config.h sync: SKIPPED (firmware/config.h not found yet)")
 
     # -------------------------------------------------------------------------
-    # 1. IK / FK & QUANTIZED STEPPER POSITIONING ACCURACY (1/16 + 6:1)
+    # 1. IK / FK & QUANTIZED STEPPER POSITIONING ACCURACY
     # -------------------------------------------------------------------------
-    print("\n--- 1. 5-BAR IK/FK & QUANTIZED POSITIONING ACCURACY (A4988 1/16 + 6:1 GEAR) ---")
+    print(
+        f"\n--- 1. 5-BAR IK/FK & QUANTIZED POSITIONING ACCURACY "
+        f"(A4988 1/{cfg.MICROSTEPPING} + {cfg.GEAR_RATIO:g}:1) ---"
+    )
     rep_samples, grid_samples = evaluate_wafer_workspace(
         microsteps=cfg.MICROSTEPPING, gear_ratio=cfg.GEAR_RATIO
     )
@@ -448,9 +457,14 @@ def run_validation(save_plots: bool = True) -> bool:
         for r in study_rows
         if r.microstepping == cfg.MICROSTEPPING and math.isclose(r.gear_ratio, cfg.GEAR_RATIO)
     )
+    geared_spec_row = next(
+        r
+        for r in study_rows
+        if r.microstepping == cfg.MICROSTEPPING and math.isclose(r.gear_ratio, 6.0)
+    )
     check_ik_fk = max_rt_err < 1e-9
     check_pos_err = (
-        selected_row.passes_100pct_pads and selected_row.passes_100pct_circle
+        geared_spec_row.passes_100pct_pads and geared_spec_row.passes_100pct_circle
     )
 
     # -------------------------------------------------------------------------
@@ -459,7 +473,7 @@ def run_validation(save_plots: bool = True) -> bool:
     print("\n--- 1C. NON-DESTRUCTIVE WAFER_CENTER_Y SENSITIVITY SWEEP (cad_parameters.py UNCHANGED) ---")
     wafer_y_rows = run_wafer_y_sensitivity_sweep(
         wafer_y_values_mm=(204.3, 194.3, 184.3, 174.3, 164.3),
-        geared_ratio=cfg.GEAR_RATIO,
+        geared_ratio=6.0,
     )
     print(
         f"{'WAFER_CENTER_Y':>15} {'Base Gap':>10} {'Reachable':>11} {'Min Gamma':>10} "
@@ -581,8 +595,10 @@ def run_validation(save_plots: bool = True) -> bool:
     # -------------------------------------------------------------------------
     print("\n--- 5. FIRMWARE PYTHON GRBL G-CODE CONTROLLER AUDIT (VERSION A 204.3 & VERSION B 194.3) ---")
     gcode_audits = validate_firmware_gcode_controller()
+    gcode_geared = validate_geared_accuracy_gcode(gear_ratio=6.0)
     gcode_a_off, gcode_a_demo, gcode_a_rel, gcode_b_off, gcode_b_demo, gcode_b_rel = gcode_audits
-    for gc in gcode_audits:
+    all_gcode_audits = (*gcode_audits, gcode_geared)
+    for gc in all_gcode_audits:
         print(
             f"  {gc.mode_name:<40} | settings={_status_str(gc.grbl_settings_ok)} | "
             f"midrun_$1={gc.midrun_dollar1_count} | probe_safe={gc.all_g1_moves_retracted and gc.waypoint_probe_sequences_ok} | "
@@ -594,13 +610,14 @@ def run_validation(save_plots: bool = True) -> bool:
     check_gcode_b_official = gcode_b_off.all_passed
     check_gcode_b_demo = gcode_b_demo.all_passed
     check_gcode_release_at_end = gcode_a_rel.all_passed and gcode_b_rel.all_passed
-    check_zero_midrun_eeprom = all(gc.zero_midrun_eeprom_writes_ok for gc in gcode_audits)
+    check_gcode_geared_accuracy = gcode_geared.all_passed
+    check_zero_midrun_eeprom = all(gc.zero_midrun_eeprom_writes_ok for gc in all_gcode_audits)
     check_probe_retract_safety = all(
         gc.probe_retract_before_first_g1
         and gc.all_g1_moves_retracted
         and gc.waypoint_probe_sequences_ok
         and gc.probe_guard_raises_on_deployed_g1
-        for gc in gcode_audits
+        for gc in all_gcode_audits
     )
 
     # -------------------------------------------------------------------------
@@ -657,7 +674,8 @@ def run_validation(save_plots: bool = True) -> bool:
         (
             f"Max positioning error <= {cfg.SPEC_MAX_POS_ERROR_MM:.2f} mm (100% 300 mm wafer)",
             check_pos_err,
-            f"657-pad={selected_row.max_error_657_pads_mm:.4f} mm, full-circle={selected_row.max_error_full_circle_mm:.4f} mm @ 1/{cfg.MICROSTEPPING}+{cfg.GEAR_RATIO:.0f}:1",
+            f"6:1={geared_spec_row.max_error_657_pads_mm:.4f}/{geared_spec_row.max_error_full_circle_mm:.4f} mm "
+            f"(active 1/{cfg.MICROSTEPPING}+{cfg.GEAR_RATIO:g}:1={selected_row.max_error_657_pads_mm:.4f} mm)",
         ),
         (
             f"Travel speed >= 10 mm/s & Uno step rate <= 30 kHz",
@@ -705,7 +723,12 @@ def run_validation(save_plots: bool = True) -> bool:
             f"A_ok={gcode_a_rel.end_release_ok}, B_ok={gcode_b_rel.end_release_ok}, midrun_$1=0",
         ),
         (
-            "GRBL G-code — Zero mid-run $1= EEPROM writes (all 6 runs)",
+            "GRBL G-code — Geared 1/16 + 6:1 Accuracy Spec (<= 0.25 mm)",
+            check_gcode_geared_accuracy,
+            f"G1={gcode_geared.g1_count}, max_q={gcode_geared.max_g1_quantized_error_mm:.4f} mm, 10mm={gcode_geared.step_10mm_speed_mm_s:.1f} mm/s",
+        ),
+        (
+            "GRBL G-code — Zero mid-run $1= EEPROM writes (all 7 runs)",
             check_zero_midrun_eeprom,
             "0 mid-run $1= commands across all modes & versions",
         ),

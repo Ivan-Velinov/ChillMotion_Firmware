@@ -53,15 +53,15 @@ constexpr double CHAMBER_CENTER_Y_MM  = 104.3;  // Wafer flush at top of chamber
 constexpr double ARM_CLEARANCE_MM     = 0.0;    // Extra radial safety margin inside chamber wall
 
 // =============================================================================
-// 3. HOMING SWITCH POSE & CALIBRATION HOOKS (deg, mm)
+// 3. STACKED BASE-BAR HOME DATUM & CALIBRATION HOOKS (deg, mm)
 // =============================================================================
-/// Exact CAD motor IK angles when Xurui XV-156 homing switches engage
-constexpr double IK_HOME_ANGLE_LEFT_DEG  = 13.8;
-constexpr double IK_HOME_ANGLE_RIGHT_DEG = 166.2;
+/// Motor IK angles when both lower arms (Pipe C) are stacked directly over base bar (Pipe E)
+constexpr double IK_HOME_ANGLE_LEFT_DEG  = 0.0;
+constexpr double IK_HOME_ANGLE_RIGHT_DEG = 180.0;
 
-/// End-effector IK coordinates at the CAD home pose
+/// End-effector IK coordinates at the stacked base-bar home datum: sqrt(L2^2 - (L1 - D/2)^2)
 constexpr double HOME_END_EFFECTOR_X_MM = 0.0;
-constexpr double HOME_END_EFFECTOR_Y_MM = 204.3517;
+constexpr double HOME_END_EFFECTOR_Y_MM = 137.3745;
 
 /// Calibration offsets (default 0.0 for ideal rigid assembly; tune on physical build)
 constexpr double HOME_OFFSET_L_DEG  = 0.0;  ///< Added to left motor home angle after switch contact

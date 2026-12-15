@@ -33,15 +33,13 @@ Note on CAD Masses:
 D_MM: float = 310.0
 
 # Lower (motor-driven) arm center-to-center lengths (motor shaft axis to elbow pivot axis):
-#   Left chain:  Revolute 13 (-155.0, 7.5) -> Assembled Arm (no raiser):2 / Revolute 3 (+96.0382, 69.1609)
-#   Right chain: Revolute 12 (+155.0, 7.5) -> Assembled Arm (no raiser):1 / Revolute 3 (-96.0382, 69.1609)
+#   Measured in CAD extraction reference pose (Revolute 13/12 -> Assembled Arm Revolute 3)
 L1_LEFT_MM: float = 258.5
 L1_RIGHT_MM: float = 258.5
 L1_MM: float = 258.5
 
 # Upper forearm center-to-center lengths (elbow pivot axis to end-effector joint axis):
-#   Left chain:  Assembled Arm (no raiser):2 / Revolute 3 (+96.0382, 69.1609) -> Revolute 11 (0.0, 211.8517)
-#   Right chain: Assembled Arm (no raiser):1 / Revolute 3 (-96.0382, 69.1609) -> Revolute 10 (0.0, 211.8517)
+#   Measured in CAD extraction reference pose (Assembled Arm Revolute 3 -> Revolute 10/11)
 L2_LEFT_MM: float = 172.0
 L2_RIGHT_MM: float = 172.0
 L2_MM: float = 172.0
@@ -95,31 +93,34 @@ PIPE_D_LENGTH_MM: float = 136.0     # Assembled Arm (no raiser):1 & :2 + Pipe D:
 
 
 # =============================================================================
-# 4. HOMING SWITCHES & CAD REFERENCE POSE (deg, mm)
+# 4. STACKED BASE-BAR HOME DATUM & HOMING SWITCH GEOMETRY (deg, mm)
 # =============================================================================
-# In the inspected CAD pose, both motor shaft screws ("Right/Left Shaft screw - 4.5 mm protrusion:1")
-# are in direct contact (0.0 mm measured gap) with the 4.8 mm rollers of the mounted
-# "Right/Left Xurui XV-156 switch (measured):1" microswitches.
+# Home datum: both lower arms (Pipe C) stacked directly over the base tie bar (Pipe E),
+# aligned with a removable straightedge or clip before setting G92.
+# Verified in Fusion CAD (`Demo Assembly - Homing Switches`) with >= 12.0 mm arm/stack
+# clearance and >= 17.996 mm elbow-to-riser clearance across the full southern wafer sweep.
+# Note: Xurui XV-156 roller switches act as pass-through triggers; GRBL Hard Limits must
+# remain disabled ($21=0) because southern wafer pads swing past 0 deg / 180 deg.
 
-# Fusion Revolute joint angles at homing switch contact (rotation about Fusion +Y axis; 0 deg = +Z):
-FUSION_HOME_ANGLE_LEFT_DEG: float = 76.2    # Revolute 13 (Pipe B Stack:1 <-> Base:1+Motor Mount:1 stepper)
-FUSION_HOME_ANGLE_RIGHT_DEG: float = -76.2  # Revolute 12 (Pipe A Stack:1 <-> Base:1+Motor Mount:2 stepper)
+# Fusion Revolute joint angles at stacked base-bar home datum (rotation about Fusion +Y; 0 deg = +Z):
+FUSION_HOME_ANGLE_LEFT_DEG: float = 90.0    # Revolute 13 (Pipe B Stack:1 <-> Base:1+Motor Mount:1 stepper)
+FUSION_HOME_ANGLE_RIGHT_DEG: float = -90.0  # Revolute 12 (Pipe A Stack:1 <-> Base:1+Motor Mount:2 stepper)
 
-# Equivalent 2D IK motor angles at homing switch contact (CCW from +X_ik axis; theta_ik = 90 - fusion_deg):
+# Equivalent 2D IK motor angles at stacked base-bar home datum (CCW from +X_ik; theta_ik = 90 - fusion_deg):
 # Positive rotation about Fusion +Y rotates +Z toward +X (clockwise in top-down X_ik/Y_ik view).
 FUSION_TO_IK_ANGLE_SIGN: int = -1
 FUSION_ZERO_IN_IK_DEG: float = 90.0
-IK_HOME_ANGLE_LEFT_DEG: float = 13.8        # Left motor -> Right elbow (Elbow 2) at home pose
-IK_HOME_ANGLE_RIGHT_DEG: float = 166.2      # Right motor -> Left elbow (Elbow 1) at home pose
+IK_HOME_ANGLE_LEFT_DEG: float = 0.0         # Left motor -> Right elbow (+103.5, 0.0 mm) at home datum
+IK_HOME_ANGLE_RIGHT_DEG: float = 180.0      # Right motor -> Left elbow (-103.5, 0.0 mm) at home datum
 
-# Passive joint angles and end-effector coordinates at the CAD homing pose:
-HOME_ELBOW_RIGHT_CHAIN_DEG: float = 110.1426  # Assembled Arm (no raiser):1 / Revolute 3
-HOME_ELBOW_LEFT_CHAIN_DEG: float = 249.8574   # Assembled Arm (no raiser):2 / Revolute 3
-HOME_END_EFFECTOR_REV10_DEG: float = 326.0574 # Revolute 10 (End Affector:1 <-> Arm 1)
-HOME_END_EFFECTOR_REV11_DEG: float = 326.0574 # Revolute 11 (End Affector:1 <-> Arm 2)
-HOME_TRANSMISSION_ANGLE_DEG: float = 67.8851  # Interior angle between forearms at end-effector joint P
-HOME_END_EFFECTOR_FUSION_XZ_MM: tuple[float, float] = (0.0, 211.8517)  # Revolute 10 & 11 axis
-HOME_END_EFFECTOR_IK_XY_MM: tuple[float, float] = (0.0, 204.3517)      # Z_fusion - 7.5 mm
+# Passive joint angles and end-effector coordinates at the stacked base-bar home datum:
+HOME_ELBOW_RIGHT_CHAIN_DEG: float = 126.9949  # Assembled Arm (no raiser):1 / Revolute 3
+HOME_ELBOW_LEFT_CHAIN_DEG: float = 233.0051   # Assembled Arm (no raiser):2 / Revolute 3
+HOME_END_EFFECTOR_REV10_DEG: float = 323.0051 # Revolute 10 (End Affector:1 <-> Arm 1)
+HOME_END_EFFECTOR_REV11_DEG: float = 323.0051 # Revolute 11 (End Affector:1 <-> Arm 2)
+HOME_TRANSMISSION_ANGLE_DEG: float = 73.9898  # Interior angle between forearms at end-effector joint P
+HOME_END_EFFECTOR_FUSION_XZ_MM: tuple[float, float] = (0.0, 144.8745)  # Revolute 10 & 11 axis
+HOME_END_EFFECTOR_IK_XY_MM: tuple[float, float] = (0.0, 137.3745)      # Z_fusion - 7.5 mm = sqrt(L2^2 - (L1 - D/2)^2)
 
 # Homing switch & actuator screw geometry:
 HOMING_SWITCH_ROLLER_DIAMETER_MM: float = 4.8   # Right/Left Xurui XV-156 switch -> Black roller - 4.8 mm

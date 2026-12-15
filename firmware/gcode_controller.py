@@ -287,6 +287,7 @@ class GcodeProgram:
     min_wall_clearance_mm: float = float("inf")
     min_gamma_deg: float = float("inf")
     max_gamma_deg: float = 0.0
+    waypoint_cmd_ranges: list[tuple[int, int, int, int, int]] = field(default_factory=list)
 
     def to_text(self) -> str:
         return "\n".join(self.lines) + "\n"
@@ -310,19 +311,49 @@ class GrblGcodeController:
         probe_retract_cmd: str = cfg.PROBE_RETRACT_CMD,
         probe_deploy_cmd: str = cfg.PROBE_DEPLOY_CMD,
         wafer_center_y_mm: float | None = None,
+        max_joint_accel_deg_s2: float = cfg.MAX_JOINT_ACCEL_DEG_S2,
+        microstepping: int = cfg.MICROSTEPPING,
+        gear_ratio: float = cfg.GEAR_RATIO,
+        dwell_s_override: float | None = None,
+        chamber_center_y_mm: float | None = None,
+        speed_scale: float = 1.0,
     ) -> None:
+        if feed_deg_per_min <= 0.0:
+            raise ValueError("feed_deg_per_min must be > 0.")
+        if max_joint_accel_deg_s2 <= 0.0:
+            raise ValueError("max_joint_accel_deg_s2 must be > 0.")
+        if microstepping <= 0:
+            raise ValueError("microstepping must be > 0.")
+        if gear_ratio <= 0.0:
+            raise ValueError("gear_ratio must be > 0.")
+        if not (0.25 <= speed_scale <= 1.0):
+            raise ValueError("speed_scale must be between 0.25 and 1.0.")
+        if dwell_s_override is not None and dwell_s_override <= 0.0:
+            raise ValueError("dwell_s_override must be > 0.")
+        if settle_time_s < 0.0 or post_dwell_hold_s < 0.0:
+            raise ValueError("settle_time_s and post_dwell_hold_s must be >= 0.")
+
         self.cal = cal
         self.demo_mode = demo_mode
-        self.settle_time_s = settle_time_s
-        self.post_dwell_hold_s = post_dwell_hold_s
-        self.feed_deg_per_min = feed_deg_per_min
-        self.step_mm = step_mm
+        self.settle_time_s = float(settle_time_s)
+        self.post_dwell_hold_s = float(post_dwell_hold_s)
+        self.feed_deg_per_min = float(feed_deg_per_min)
+        self.step_mm = float(step_mm)
         self.probe_retract_cmd = probe_retract_cmd
         self.probe_deploy_cmd = probe_deploy_cmd
         self.wafer_center_y_mm = (
             cfg.WAFER_CENTER_Y_MM if wafer_center_y_mm is None else float(wafer_center_y_mm)
         )
-        self.chamber_center_y_mm = compute_chamber_center_y(self.wafer_center_y_mm)
+        self.max_joint_accel_deg_s2 = float(max_joint_accel_deg_s2)
+        self.microstepping = int(microstepping)
+        self.gear_ratio = float(gear_ratio)
+        self.dwell_s_override = None if dwell_s_override is None else float(dwell_s_override)
+        self.chamber_center_y_mm = (
+            compute_chamber_center_y(self.wafer_center_y_mm)
+            if chamber_center_y_mm is None
+            else float(chamber_center_y_mm)
+        )
+        self.speed_scale = float(speed_scale)
         self._probe_deployed: bool = False
 
     @property
@@ -330,7 +361,21 @@ class GrblGcodeController:
         return self._probe_deployed
 
     @property
+    def steps_per_rev(self) -> int:
+        return int(round(cfg.FULL_STEPS_PER_REV * self.microstepping * self.gear_ratio))
+
+    @property
+    def steps_per_deg(self) -> float:
+        return (cfg.FULL_STEPS_PER_REV * self.microstepping * self.gear_ratio) / 360.0
+
+    @property
+    def effective_feed_deg_per_min(self) -> float:
+        return self.feed_deg_per_min * self.speed_scale
+
+    @property
     def active_dwell_s(self) -> float:
+        if self.dwell_s_override is not None:
+            return self.dwell_s_override
         return cfg.get_active_dwell_s(self.demo_mode)
 
     def emit_probe_retract(self, lines: list[str]) -> None:
@@ -356,7 +401,7 @@ class GrblGcodeController:
                 "Unsafe G1 move rejected: Z-probe is currently deployed! "
                 "Emit PROBE_RETRACT_CMD before any XY travel."
             )
-        feed = self.feed_deg_per_min if feed_deg_per_min is None else feed_deg_per_min
+        feed = self.effective_feed_deg_per_min if feed_deg_per_min is None else feed_deg_per_min
         lines.append(f"G1 X{x_deg:.4f} Y{y_deg:.4f} F{feed:.1f}")
 
     def build_header(
@@ -365,11 +410,21 @@ class GrblGcodeController:
         start_y_deg: float,
         include_grbl_settings: bool = True,
         wafer_center_y_mm: float | None = None,
+        chamber_center_y_mm: float | None = None,
     ) -> list[str]:
-        """Emit GRBL startup header: 1/16*6:1 calibration, accel/speed, single $1=255, and probe retract."""
-        mode_label = "DEMO (2.0 s)" if self.demo_mode else "OFFICIAL (30.0 s)"
+        """Emit GRBL startup header: calibration, accel/speed, single $1=255, and probe retract."""
+        dwell_s = self.active_dwell_s
+        if self.dwell_s_override is not None:
+            mode_label = f"CUSTOM ({dwell_s:.2f} s)"
+        else:
+            mode_label = "DEMO (2.0 s)" if self.demo_mode else "OFFICIAL (30.0 s)"
         wy = self.wafer_center_y_mm if wafer_center_y_mm is None else float(wafer_center_y_mm)
-        cy = compute_chamber_center_y(wy)
+        if chamber_center_y_mm is not None:
+            cy = float(chamber_center_y_mm)
+        elif wafer_center_y_mm is None:
+            cy = self.chamber_center_y_mm
+        else:
+            cy = compute_chamber_center_y(wy)
         lines = [
             "; =============================================================================",
             "; ChillMotion Prober — 5-Bar Linkage GRBL G-Code (X = Left deg, Y = Right deg)",
@@ -377,10 +432,11 @@ class GrblGcodeController:
             f"ELBOW_L={cfg.ELBOW_L}, ELBOW_R={cfg.ELBOW_R:+d}",
             f"; Workspace: WaferCenterY={wy:.1f} mm, ChamberCenterY={cy:.1f} mm "
             f"(Base-to-Wafer Gap={wy - cfg.WAFER_RADIUS_MM:.1f} mm)",
-            f"; Hardware: Arduino Uno + A4988 1/{cfg.MICROSTEPPING} microstepping x "
-            f"{cfg.GEAR_RATIO:.0f}:1 gear ({cfg.STEPS_PER_REV} steps/rev, {cfg.STEPS_PER_DEG:.3f} steps/deg)",
-            f"; Motion: Vmax={cfg.MAX_JOINT_SPEED_DEG_S:.1f} deg/s (F{self.feed_deg_per_min:.1f}), "
-            f"Amax={cfg.MAX_JOINT_ACCEL_DEG_S2:.1f} deg/s^2",
+            f"; Hardware: Arduino Uno + A4988 1/{self.microstepping} microstepping x "
+            f"{self.gear_ratio:g}:1 gear ({self.steps_per_rev} steps/rev, {self.steps_per_deg:.3f} steps/deg)",
+            f"; Motion: Vmax={self.feed_deg_per_min / 60.0:.1f} deg/s ($110={self.feed_deg_per_min:.1f}), "
+            f"F={self.effective_feed_deg_per_min:.1f} deg/min ({self.speed_scale * 100.0:.0f}% scale), "
+            f"Amax={self.max_joint_accel_deg_s2:.1f} deg/s^2",
             f"; Dwell Mode: {mode_label} | Settle={self.settle_time_s:.2f} s | "
             f"Post-Dwell Hold={self.post_dwell_hold_s:.2f} s",
             "; Drift Prevention: $1=255 emitted ONCE at startup (zero mid-run EEPROM writes)",
@@ -388,7 +444,14 @@ class GrblGcodeController:
             "; =============================================================================",
         ]
         if include_grbl_settings:
-            for key, val in cfg.get_grbl_settings_dict().items():
+            settings = cfg.get_grbl_settings_dict()
+            settings["$100"] = round(self.steps_per_deg, 3)
+            settings["$101"] = round(self.steps_per_deg, 3)
+            settings["$110"] = round(self.feed_deg_per_min, 1)
+            settings["$111"] = round(self.feed_deg_per_min, 1)
+            settings["$120"] = round(self.max_joint_accel_deg_s2, 1)
+            settings["$121"] = round(self.max_joint_accel_deg_s2, 1)
+            for key, val in settings.items():
                 if isinstance(val, int):
                     lines.append(f"{key}={val}")
                 elif key in ("$100", "$101"):
@@ -406,6 +469,55 @@ class GrblGcodeController:
         lines.append("")
         return lines
 
+    def plan_manual_jog(
+        self,
+        current_xy: tuple[float, float],
+        target_xy: tuple[float, float],
+        *,
+        probe_currently_deployed: bool = False,
+        prev_angles_deg: tuple[float, float] | None = None,
+    ) -> tuple[list[str], IKResult]:
+        """Plan a safe retracted manual jog from `current_xy` to `target_xy`."""
+        ik_start = solve_5bar_ik(
+            current_xy[0],
+            current_xy[1],
+            self.cal,
+            chamber_center_y_mm=self.chamber_center_y_mm,
+        )
+        prev_tL, prev_tR = (
+            (ik_start.theta_l_deg, ik_start.theta_r_deg)
+            if prev_angles_deg is None
+            else prev_angles_deg
+        )
+
+        lines: list[str] = []
+        self._probe_deployed = bool(probe_currently_deployed)
+        if self._probe_deployed:
+            self.emit_probe_retract(lines)
+
+        x0, y0 = float(current_xy[0]), float(current_xy[1])
+        x1, y1 = float(target_xy[0]), float(target_xy[1])
+        dist = math.hypot(x1 - x0, y1 - y0)
+        n_steps = max(1, int(math.ceil(dist / self.step_mm)))
+
+        last_ik = ik_start
+        for k in range(1, n_steps + 1):
+            frac = k / n_steps
+            px = x0 + (x1 - x0) * frac
+            py = y0 + (y1 - y0) * frac
+            last_ik = solve_5bar_ik(
+                px,
+                py,
+                self.cal,
+                chamber_center_y_mm=self.chamber_center_y_mm,
+            )
+            tL = unwrap_deg(prev_tL, last_ik.theta_l_deg)
+            tR = unwrap_deg(prev_tR, last_ik.theta_r_deg)
+            prev_tL, prev_tR = tL, tR
+            gL, gR = angle_to_grbl_deg(tL, tR, self.cal)
+            self.emit_g1_move(lines, gL, gR)
+        return lines, last_ik
+
     def plan_trajectory(
         self,
         waypoints: Sequence[tuple[float, float]],
@@ -414,6 +526,8 @@ class GrblGcodeController:
         include_grbl_settings: bool = True,
         release_at_end: bool = False,
         wafer_center_y_mm: float | None = None,
+        chamber_center_y_mm: float | None = None,
+        dwell_s_override: float | None = None,
     ) -> GcodeProgram:
         """Plan straight-line Cartesian segments and emit complete GRBL G-code program."""
         if len(waypoints) < 2:
@@ -424,11 +538,21 @@ class GrblGcodeController:
         active_wy = (
             self.wafer_center_y_mm if wafer_center_y_mm is None else float(wafer_center_y_mm)
         )
-        active_chamber_y = compute_chamber_center_y(active_wy)
+        if chamber_center_y_mm is not None:
+            active_chamber_y = float(chamber_center_y_mm)
+        elif wafer_center_y_mm is None:
+            active_chamber_y = self.chamber_center_y_mm
+        else:
+            active_chamber_y = compute_chamber_center_y(active_wy)
 
         active_demo = self.demo_mode if demo_mode is None else demo_mode
         prev_demo = self.demo_mode
+        prev_dwell_override = self.dwell_s_override
         self.demo_mode = active_demo
+        if dwell_s_override is not None:
+            if dwell_s_override <= 0.0:
+                raise ValueError("dwell_s_override must be > 0.")
+            self.dwell_s_override = float(dwell_s_override)
         try:
             dwell_s = self.active_dwell_s
 
@@ -446,7 +570,12 @@ class GrblGcodeController:
                 gR0,
                 include_grbl_settings=include_grbl_settings,
                 wafer_center_y_mm=active_wy,
+                chamber_center_y_mm=active_chamber_y,
             )
+            # Track stripped executable GRBL command indices for exact pad-boundary sync
+            cmd_count = sum(1 for raw in lines if raw.split(";", 1)[0].strip())
+            waypoint_cmd_ranges: list[tuple[int, int, int, int, int]] = []
+
             frames: list[TrajectoryFrame] = [
                 TrajectoryFrame(
                     x_mm=float(waypoints[0][0]),
@@ -466,6 +595,7 @@ class GrblGcodeController:
             max_gamma = ik0.transmission_deg
 
             for wp_idx in range(1, len(waypoints)):
+                start_cmd_idx = cmd_count
                 x0, y0 = waypoints[wp_idx - 1]
                 x1, y1 = waypoints[wp_idx]
                 dist = math.hypot(x1 - x0, y1 - y0)
@@ -498,6 +628,7 @@ class GrblGcodeController:
 
                     gL, gR = angle_to_grbl_deg(tL, tR, self.cal)
                     self.emit_g1_move(lines, gL, gR)
+                    cmd_count += 1
                     frames.append(
                         TrajectoryFrame(
                             x_mm=px,
@@ -516,13 +647,28 @@ class GrblGcodeController:
                 lines.append(
                     f"G4 P{self.settle_time_s:.2f} ; Pre-probe settle (holding torque LOCKED)"
                 )
+                cmd_count += 1
+                deploy_cmd_idx = cmd_count
                 self.emit_probe_deploy(lines)
+                cmd_count += 1
+                if self.dwell_s_override is not None:
+                    dwell_tag = f"CUSTOM ({dwell_s:.2f} s)"
+                else:
+                    dwell_tag = "DEMO" if active_demo else "OFFICIAL"
                 lines.append(
-                    f"G4 P{dwell_s:.2f} ; Probe dwell ({'DEMO' if active_demo else 'OFFICIAL'} mode, holding torque LOCKED)"
+                    f"G4 P{dwell_s:.2f} ; Probe dwell ({dwell_tag} mode, holding torque LOCKED)"
                 )
+                cmd_count += 1
+                retract_cmd_idx = cmd_count
                 self.emit_probe_retract(lines)
+                cmd_count += 1
                 lines.append(
                     f"G4 P{self.post_dwell_hold_s:.2f} ; Post-dwell hold delay (holding torque LOCKED)"
+                )
+                cmd_count += 1
+                end_cmd_idx = cmd_count
+                waypoint_cmd_ranges.append(
+                    (wp_idx, start_cmd_idx, deploy_cmd_idx, retract_cmd_idx, end_cmd_idx)
                 )
                 lines.append("")
 
@@ -543,15 +689,17 @@ class GrblGcodeController:
                 dwell_s=dwell_s,
                 settle_s=self.settle_time_s,
                 post_dwell_hold_s=self.post_dwell_hold_s,
-                feed_deg_per_min=self.feed_deg_per_min,
-                steps_per_deg=cfg.STEPS_PER_DEG,
+                feed_deg_per_min=self.effective_feed_deg_per_min,
+                steps_per_deg=self.steps_per_deg,
                 singularity_warnings=singularity_warnings,
                 min_wall_clearance_mm=min_clearance,
                 min_gamma_deg=min_gamma,
                 max_gamma_deg=max_gamma,
+                waypoint_cmd_ranges=waypoint_cmd_ranges,
             )
         finally:
             self.demo_mode = prev_demo
+            self.dwell_s_override = prev_dwell_override
 
     @staticmethod
     def export_gcode(program: GcodeProgram, output_path: str | Path) -> Path:
