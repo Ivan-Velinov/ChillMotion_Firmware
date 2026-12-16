@@ -192,21 +192,24 @@ class TestDryRunStreamingAndSafety(unittest.TestCase):
         self.assertIsNone(bad2)
         self.assertEqual(wco_bad2, wco1)
 
-    def test_serial_port_filter_hides_bluetooth_and_prioritizes_arduino(self) -> None:
+    def test_serial_port_sort_keeps_all_ports_and_prioritizes_arduino(self) -> None:
         raw = [
             ("/dev/cu.Bluetooth-Incoming-Port", "n/a"),
             ("/dev/cu.debug-console", "n/a"),
+            ("/dev/cu.SolixNexusANC", "n/a"),
             ("/dev/cu.usbserial-1410", "USB Serial"),
             ("/dev/cu.usbmodem1101", "Arduino Uno"),
-            ("/dev/ttyS0", "Generic"),
         ]
-        filtered = filter_and_sort_serial_ports(raw)
-        devices = [d for d, _ in filtered]
-        self.assertNotIn("/dev/cu.Bluetooth-Incoming-Port", devices)
-        self.assertNotIn("/dev/cu.debug-console", devices)
+        ordered = filter_and_sort_serial_ports(raw)
+        devices = [d for d, _ in ordered]
+        labels = dict(ordered)
+        # All OS ports remain visible in the dropdown, with USB/Arduino adapters at the top
+        self.assertEqual(len(devices), 5)
         self.assertEqual(devices[0], "/dev/cu.usbmodem1101")
         self.assertEqual(devices[1], "/dev/cu.usbserial-1410")
-        self.assertEqual(devices[-1], "/dev/ttyS0")
+        self.assertEqual(devices[2], "/dev/cu.SolixNexusANC")
+        self.assertIn("(system)", labels["/dev/cu.Bluetooth-Incoming-Port"])
+        self.assertIn("(system)", labels["/dev/cu.debug-console"])
 
     def test_query_settings_on_connect_and_write_only_mismatched_eeprom(self) -> None:
         cfg_bench = ProberConfig(dwell_mode="custom", custom_dwell_s=0.5, settle_time_s=0.05, post_dwell_hold_s=0.05)
@@ -596,6 +599,24 @@ class TestOffscreenQtWindow(unittest.TestCase):
             app.processEvents()
             self.assertEqual(win.top_bar.mode_stack.currentIndex(), 1)
             self.assertEqual(win.top_bar.height(), h_dry)
+
+            # Port dropdown emits about_to_show on popup and auto-selects newly plugged-in Arduino
+            rescan_hits: list[int] = []
+            win.top_bar.port_combo.about_to_show.connect(lambda: rescan_hits.append(1))
+            win.top_bar.set_ports([("/dev/cu.Bluetooth-Incoming-Port", "/dev/cu.Bluetooth-Incoming-Port (system)")])
+            self.assertEqual(win.top_bar.selected_port(), "/dev/cu.Bluetooth-Incoming-Port")
+            win.top_bar.set_ports(
+                [
+                    ("/dev/cu.usbmodem1101", "/dev/cu.usbmodem1101 — Arduino Uno"),
+                    ("/dev/cu.Bluetooth-Incoming-Port", "/dev/cu.Bluetooth-Incoming-Port (system)"),
+                ]
+            )
+            self.assertEqual(win.top_bar.selected_port(), "/dev/cu.usbmodem1101")
+            win.top_bar.port_combo.showPopup()
+            app.processEvents()
+            win.top_bar.port_combo.hidePopup()
+            self.assertEqual(len(rescan_hits), 1)
+
             win.top_bar.dry_run_btn.setChecked(True)
             app.processEvents()
             self.assertEqual(win.top_bar.height(), h_dry)

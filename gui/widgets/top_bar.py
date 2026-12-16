@@ -16,7 +16,18 @@ from PySide6.QtWidgets import (
 )
 
 from gui.theme import STATE_PILL_STYLES, repolish
+from gui.transport.serial_transport import _is_usb_serial_port
 from gui.transport.stream_worker import MachineState, TelemetrySnapshot
+
+
+class _PortComboBox(QComboBox):
+    """ComboBox that triggers a live port rescan immediately before opening its popup."""
+
+    about_to_show = Signal()
+
+    def showPopup(self) -> None:
+        self.about_to_show.emit()
+        super().showPopup()
 
 
 class TopCommandBar(QFrame):
@@ -89,12 +100,15 @@ class TopCommandBar(QFrame):
         live_lay.setSpacing(6)
         port_lbl = QLabel("Port:")
         port_lbl.setObjectName("mutedText")
-        self.port_combo = QComboBox()
+        self.port_combo = _PortComboBox()
         self.port_combo.setSizeAdjustPolicy(
             QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
         )
         self.port_combo.setMinimumContentsLength(26)
         self.port_combo.setMinimumWidth(270)
+        self.port_combo.setToolTip(
+            "Select the Arduino Uno USB serial port (automatically rescans when opened)."
+        )
         self.refresh_ports_btn = QPushButton("Refresh")
         self.refresh_ports_btn.setToolTip("Rescan connected USB serial ports.")
         baud_lbl = QLabel("Baud:")
@@ -181,12 +195,25 @@ class TopCommandBar(QFrame):
         return int(self.baud_combo.currentText())
 
     def set_ports(self, ports: list[tuple[str, str]]) -> None:
+        prev_dev = self.selected_port()
+        prev_label = self.port_combo.currentText()
         self.port_combo.clear()
         if not ports:
-            self.port_combo.addItem("No USB serial ports found", userData="")
-        else:
-            for dev, label in ports:
-                self.port_combo.addItem(label, userData=dev)
+            self.port_combo.addItem("No serial ports found", userData="")
+            return
+        for dev, label in ports:
+            self.port_combo.addItem(label, userData=dev)
+        # Keep the user's previous selection unless a new USB/Arduino adapter appeared at index 0
+        # while a non-USB port was previously selected.
+        top_dev, top_label = ports[0]
+        if prev_dev and _is_usb_serial_port(prev_dev, prev_label):
+            idx = self.port_combo.findData(prev_dev)
+            if idx >= 0:
+                self.port_combo.setCurrentIndex(idx)
+        elif prev_dev and not _is_usb_serial_port(top_dev, top_label):
+            idx = self.port_combo.findData(prev_dev)
+            if idx >= 0:
+                self.port_combo.setCurrentIndex(idx)
 
     def update_state(self, snap: TelemetrySnapshot) -> None:
         st = snap.state

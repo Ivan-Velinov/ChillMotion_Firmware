@@ -39,42 +39,67 @@ class GrblStatus:
     raw: str
 
 
-_IGNORED_PORT_TOKENS: tuple[str, ...] = (
+_SYSTEM_PORT_TOKENS: tuple[str, ...] = (
     "bluetooth-incoming-port",
     "debug-console",
     "wlan-debug",
 )
 
 
-def _port_sort_key(device: str, description: str) -> tuple[int, str]:
-    """Prioritize likely Arduino / USB-serial adapters above generic ports."""
+def _is_usb_serial_port(device: str, description: str) -> bool:
     dev_l = device.lower()
     desc_l = description.lower()
-    if any(tok in desc_l for tok in ("arduino", "ch340", "ch341", "cp210", "ftdi", "usb serial")):
+    is_win_com = dev_l.startswith("com") and dev_l[3:].isdigit()
+    return (
+        is_win_com
+        or any(
+            tok in desc_l
+            for tok in ("arduino", "ch340", "ch341", "cp210", "ftdi", "usb serial", "usb-serial")
+        )
+        or any(
+            tok in dev_l for tok in ("usbmodem", "usbserial", "wchusbserial", "ttyacm", "ttyusb")
+        )
+    )
+
+
+def _is_system_port(device: str) -> bool:
+    dev_l = device.lower()
+    return any(tok in dev_l for tok in _SYSTEM_PORT_TOKENS)
+
+
+def _port_sort_key(device: str, description: str) -> tuple[int, str]:
+    """Prioritize likely Arduino / USB-serial adapters above generic and system ports."""
+    dev_l = device.lower()
+    desc_l = description.lower()
+    if any(
+        tok in desc_l
+        for tok in ("arduino", "ch340", "ch341", "cp210", "ftdi", "usb serial", "usb-serial")
+    ):
         return (0, dev_l)
     if any(tok in dev_l for tok in ("usbmodem", "usbserial", "wchusbserial", "ttyacm", "ttyusb")):
         return (1, dev_l)
+    if _is_system_port(device):
+        return (3, dev_l)
     return (2, dev_l)
 
 
 def filter_and_sort_serial_ports(
     raw_ports: list[tuple[str, str]],
 ) -> list[tuple[str, str]]:
-    """Filter non-hardware macOS virtual ports and sort USB/Arduino ports first."""
-    kept: list[tuple[str, str]] = []
+    """Sort USB/Arduino ports to the top while keeping all OS serial ports visible."""
+    items: list[tuple[tuple[int, str], str, str]] = []
     for device, desc in raw_ports:
         dev_l = device.lower()
-        if any(tok in dev_l for tok in _IGNORED_PORT_TOKENS):
-            continue
         clean_desc = (desc or "").strip()
-        label = (
-            f"{device} — {clean_desc}"
-            if clean_desc and clean_desc.lower() not in ("n/a", dev_l)
-            else device
-        )
-        kept.append((device, label))
-    kept.sort(key=lambda item: _port_sort_key(item[0], item[1]))
-    return kept
+        if clean_desc and clean_desc.lower() not in ("n/a", dev_l):
+            label = f"{device} — {clean_desc}"
+        elif _is_system_port(device):
+            label = f"{device} (system)"
+        else:
+            label = device
+        items.append((_port_sort_key(device, clean_desc), device, label))
+    items.sort(key=lambda item: item[0])
+    return [(device, label) for _, device, label in items]
 
 
 def list_serial_ports() -> list[tuple[str, str]]:

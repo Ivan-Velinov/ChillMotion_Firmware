@@ -168,6 +168,7 @@ class ProberMainWindow(QMainWindow):
         self.top_bar.dry_run_toggled.connect(self._on_dry_run_toggled)
         self.top_bar.fast_forward_toggled.connect(self._on_fast_fwd_toggled)
         self.top_bar.refresh_ports_requested.connect(lambda: self.refresh_ports(announce=True))
+        self.top_bar.port_combo.about_to_show.connect(lambda: self.refresh_ports(announce=False))
         self.top_bar.connect_clicked.connect(self.connect_or_disconnect)
         self.top_bar.clear_fault_clicked.connect(self.clear_fault)
         self.top_bar.estop_clicked.connect(self.emergency_stop)
@@ -216,7 +217,7 @@ class ProberMainWindow(QMainWindow):
                 self.console_drawer.append_line(f"[PORTS] Found {len(ports)} port(s): {names}")
             else:
                 self.console_drawer.append_line(
-                    "[PORTS] No USB serial ports found (plug in Arduino Uno and click Refresh)."
+                    "[PORTS] No serial ports found (plug in Arduino Uno via USB and click Refresh)."
                 )
 
     def connect_or_disconnect(self) -> None:
