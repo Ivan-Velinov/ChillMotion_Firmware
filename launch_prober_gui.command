@@ -74,7 +74,7 @@ if ! "$VENV_PY" -c "import chillmotion" >/dev/null 2>&1; then
     fi
 fi
 
-"$VENV_PY" -m gui.prober_gui "$@"
+"$VENV_PY" -m gui.app "$@"
 EXIT_CODE=$?
 if [ "$EXIT_CODE" -ne 0 ]; then
     echo "[ChillMotion] Application exited with error code $EXIT_CODE."

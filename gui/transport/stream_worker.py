@@ -19,7 +19,7 @@ from chillmotion.gcode import (
 from chillmotion.kinematics import grbl_deg_to_angle, solve_fk, solve_ik
 from chillmotion.patterns import get_home_anchor
 from chillmotion.presets import ProberConfig, build_controller
-from gui.serial_transport import GrblStatus, GrblTransport, parse_grbl_status
+from gui.transport.serial_transport import GrblStatus, GrblTransport, parse_grbl_status
 
 _RE_SETTING_LINE = re.compile(r"^(\$\d+)=([+-]?\d+(?:\.\d+)?)$")
 _RE_G92_CMD = re.compile(r"^G92\s+X([+-]?\d+(?:\.\d+)?)\s+Y([+-]?\d+(?:\.\d+)?)$", re.IGNORECASE)

@@ -51,7 +51,7 @@ if errorlevel 1 (
     )
 )
 
-"%VENV_PY%" -m gui.prober_gui %*
+"%VENV_PY%" -m gui.app %*
 set "EXIT_CODE=%errorlevel%"
 if not "%EXIT_CODE%"=="0" (
     echo [ChillMotion] Application exited with error code %EXIT_CODE%.

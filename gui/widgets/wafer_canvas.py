@@ -1,4 +1,4 @@
-"""Incremental dark-themed Matplotlib wafer map & live 5-bar linkage arm canvas."""
+"""Streamlined dark-themed Matplotlib 2D wafer map & live 5-bar linkage canvas."""
 
 from __future__ import annotations
 
@@ -12,25 +12,25 @@ from matplotlib.patches import Circle
 import numpy as np
 from PySide6.QtCore import Signal
 
-from chillmotion import config as fw_cfg
-from gui.stream_worker import TelemetrySnapshot
+from chillmotion import config as cfg
+from gui.transport.stream_worker import TelemetrySnapshot
 
 
 class WaferCanvas(FigureCanvasQTAgg):
-    """Embedded 2D wafer, chamber, and live 5-bar arm canvas with incremental updates."""
+    """Embedded 2D wafer, chamber, and live 5-bar arm canvas with incremental artist updates."""
 
     pad_clicked = Signal(float, float)
 
     _THROTTLE_INTERVAL_S: float = 0.08  # ~12.5 Hz incremental artist refresh
 
     def __init__(self, parent=None) -> None:
-        self.fig = Figure(figsize=(6.8, 6.8), dpi=100, facecolor="#12161f")
+        self.fig = Figure(figsize=(6.8, 6.4), dpi=100, facecolor="#0f141d")
         super().__init__(self.fig)
         if parent is not None:
             self.setParent(parent)
 
         self.ax = self.fig.add_subplot(111)
-        self.fig.subplots_adjust(left=0.09, right=0.97, top=0.93, bottom=0.22)
+        self.fig.subplots_adjust(left=0.10, right=0.97, top=0.93, bottom=0.13)
 
         self._grid_pads: list[tuple[float, float]] = []
         self._planned_pads: list[tuple[float, float]] = []
@@ -38,6 +38,7 @@ class WaferCanvas(FigureCanvasQTAgg):
         self._last_draw_s: float = 0.0
         self._last_probe_state: bool | None = None
         self._legend = None
+        self._hover_text = None
 
         # Pre-created dynamic artists (mutated incrementally; never ax.clear() on ticks)
         self._arm_l_line = None
@@ -48,6 +49,27 @@ class WaferCanvas(FigureCanvasQTAgg):
         self._completed_pad_scatter = None
 
         self.mpl_connect("button_press_event", self._on_mouse_press)
+        self.mpl_connect("motion_notify_event", self._on_mouse_move)
+
+    @property
+    def arm_artist_id(self) -> int:
+        """Public handle identity for verifying incremental non-rebuilding redraws in tests."""
+        return id(self._arm_l_line)
+
+    @property
+    def legend_item_count(self) -> int:
+        """Return number of items currently shown in the canvas legend."""
+        return len(self._legend.texts) if self._legend is not None else 0
+
+    def legend_is_below_axes(self) -> bool:
+        """Verify the legend bounding box sits cleanly below the plot axes."""
+        if self._legend is None:
+            return True
+        self.draw()
+        renderer = self.fig.canvas.get_renderer()
+        leg_bbox = self._legend.get_window_extent(renderer)
+        ax_bbox = self.ax.get_window_extent(renderer)
+        return float(leg_bbox.y1) <= float(ax_bbox.y0) + 1.0
 
     def set_custom_click_enabled(self, enabled: bool) -> None:
         self._custom_mode = bool(enabled)
@@ -64,77 +86,103 @@ class WaferCanvas(FigureCanvasQTAgg):
     ) -> None:
         """Rebuild the static chamber/wafer backdrop and reset reusable dynamic artists."""
         self.ax.clear()
-        self.ax.set_facecolor("#181e2a")
+        self.ax.set_facecolor("#141b27")
         self.ax.set_aspect("equal")
-        self.ax.grid(True, linestyle="--", linewidth=0.6, color="#2b3548", alpha=0.7)
+        self.ax.grid(True, linestyle="--", linewidth=0.55, color="#243044", alpha=0.65)
 
         self._grid_pads = list(all_grid_pads)
         self._planned_pads = list(planned_pads)
         self._last_probe_state = None
 
-        chamber_r = fw_cfg.CHAMBER_RADIUS_MM
-        wafer_r = fw_cfg.WAFER_RADIUS_MM
-        margin = 35.0
+        chamber_r = cfg.CHAMBER_RADIUS_MM
+        wafer_r = cfg.WAFER_RADIUS_MM
+        margin = 30.0
         self.ax.set_xlim(-chamber_r - margin, chamber_r + margin)
-        self.ax.set_ylim(chamber_center_y_mm - chamber_r - margin, chamber_center_y_mm + chamber_r + margin)
-        self.ax.set_xlabel("X (mm)", color="#cbd5e1", fontsize=9)
-        self.ax.set_ylabel("Y from Motor Baseline (mm)", color="#cbd5e1", fontsize=9)
-        self.ax.tick_params(colors="#94a3b8", labelsize=8)
+        self.ax.set_ylim(
+            chamber_center_y_mm - chamber_r - margin,
+            chamber_center_y_mm + chamber_r + margin,
+        )
+        self.ax.set_xlabel("X (mm)", color="#94a3b8", fontsize=8.5)
+        self.ax.set_ylabel("Y from Motor Baseline (mm)", color="#94a3b8", fontsize=8.5)
+        self.ax.tick_params(colors="#64748b", labelsize=7.8)
         for spine in self.ax.spines.values():
-            spine.set_color("#334155")
+            spine.set_color("#263245")
 
-        # 500 mm chamber & 320 mm cold plate & 300 mm wafer
+        # Static geometry (cleanly unlabeled so legend stays uncluttered)
         self.ax.add_patch(
             Circle(
                 (0.0, chamber_center_y_mm),
                 chamber_r,
-                facecolor="#1b2230",
-                edgecolor="#64748b",
-                linewidth=2.0,
+                facecolor="#161f2e",
+                edgecolor="#475569",
+                linewidth=1.8,
                 zorder=0,
-                label="500 mm Chamber",
             )
         )
         self.ax.add_patch(
             Circle(
                 (0.0, wafer_center_y_mm),
-                160.0,
+                cfg.COLD_PLATE_RADIUS_MM,
                 facecolor="none",
-                edgecolor="#b45309",
-                linewidth=1.1,
+                edgecolor="#92400e",
+                linewidth=1.0,
                 linestyle=":",
                 zorder=1,
-                label="320 mm Cold Plate",
             )
         )
         self.ax.add_patch(
             Circle(
                 (0.0, wafer_center_y_mm),
                 wafer_r,
-                facecolor="#1e293b",
+                facecolor="#1b2638",
                 edgecolor="#38bdf8",
-                linewidth=1.5,
+                linewidth=1.4,
                 zorder=2,
-                label="300 mm Wafer",
             )
         )
 
-        # All grid pads (pending slate)
+        # Available 657 die pad grid (subtle backdrop)
         if all_grid_pads:
             arr = np.asarray(all_grid_pads, dtype=float)
             self.ax.scatter(
                 arr[:, 0],
                 arr[:, 1],
-                s=18,
+                s=16,
                 marker="s",
-                color="#334155",
-                edgecolors="#475569",
-                linewidths=0.4,
+                color="#2c3a4f",
+                edgecolors="#3b4d68",
+                linewidths=0.35,
                 zorder=3,
-                label="Available Pads",
             )
 
-        # Planned pattern pads (cyan)
+        # Planned travel path
+        if len(travel_path) >= 2:
+            arr_t = np.asarray(travel_path, dtype=float)
+            self.ax.plot(
+                arr_t[:, 0],
+                arr_t[:, 1],
+                linestyle="--",
+                linewidth=1.15,
+                color="#38bdf8",
+                alpha=0.50,
+                zorder=4,
+            )
+
+        # Motor baseline (-D/2, 0) <-> (+D/2, 0)
+        half_d = cfg.D_MM * 0.5
+        self.ax.plot(
+            [-half_d, half_d],
+            [0.0, 0.0],
+            "s--",
+            color="#64748b",
+            linewidth=1.4,
+            markersize=5.5,
+            zorder=5,
+        )
+
+        # === 5 STREAMLINED LEGEND ITEMS (Planned, Active, Completed, Skipped, Home) ===
+        empty_xy = np.empty((0, 2), dtype=float)
+
         if planned_pads:
             arr_p = np.asarray(planned_pads, dtype=float)
             self.ax.scatter(
@@ -145,61 +193,37 @@ class WaferCanvas(FigureCanvasQTAgg):
                 color="#0ea5e9",
                 edgecolors="#bae6fd",
                 linewidths=0.6,
-                zorder=4,
+                zorder=5,
                 label=f"Planned ({len(planned_pads)})",
             )
-
-        # Skipped / out-of-bounds pads (red X)
-        if skipped_pads:
-            arr_s = np.asarray(skipped_pads, dtype=float)
+        else:
             self.ax.scatter(
-                arr_s[:, 0],
-                arr_s[:, 1],
-                s=46,
-                marker="x",
-                color="#ef4444",
-                linewidths=1.5,
+                empty_xy[:, 0],
+                empty_xy[:, 1],
+                s=34,
+                marker="s",
+                color="#0ea5e9",
+                edgecolors="#bae6fd",
+                linewidths=0.6,
                 zorder=5,
-                label=f"Skipped ({len(skipped_pads)})",
+                label="Planned (0)",
             )
 
-        # Planned travel path
-        if len(travel_path) >= 2:
-            arr_t = np.asarray(travel_path, dtype=float)
-            self.ax.plot(
-                arr_t[:, 0],
-                arr_t[:, 1],
-                linestyle="--",
-                linewidth=1.2,
-                color="#38bdf8",
-                alpha=0.55,
-                zorder=5,
-                label="Travel Path",
-            )
-
-        # Motor baseline (-D/2, 0) <-> (+D/2, 0)
-        half_d = fw_cfg.D_MM * 0.5
-        self.ax.plot(
-            [-half_d, half_d],
-            [0.0, 0.0],
-            "s--",
-            color="#94a3b8",
-            linewidth=1.5,
-            markersize=6,
-            zorder=6,
-            label=f"Motors (D={fw_cfg.D_MM:.0f} mm)",
+        self._active_pad_scatter = self.ax.scatter(
+            empty_xy[:, 0],
+            empty_xy[:, 1],
+            s=70,
+            marker="s",
+            color="#f59e0b",
+            edgecolors="#fef3c7",
+            linewidths=1.0,
+            zorder=7,
+            label="Active",
         )
-
-        # Home marker
-        hx, hy = fw_cfg.HOME_END_EFFECTOR_IK_XY_MM
-        self.ax.scatter([hx], [hy], s=110, marker="*", color="#c084fc", zorder=6, label="CAD Home")
-
-        # Reusable dynamic artists for incremental live updates
-        empty_xy = np.empty((0, 2), dtype=float)
         self._completed_pad_scatter = self.ax.scatter(
             empty_xy[:, 0],
             empty_xy[:, 1],
-            s=40,
+            s=38,
             marker="s",
             color="#22c55e",
             edgecolors="#dcfce7",
@@ -207,62 +231,87 @@ class WaferCanvas(FigureCanvasQTAgg):
             zorder=6,
             label="Completed",
         )
-        self._active_pad_scatter = self.ax.scatter(
-            empty_xy[:, 0],
-            empty_xy[:, 1],
-            s=72,
-            marker="s",
-            color="#f59e0b",
-            edgecolors="#fef3c7",
-            linewidths=1.0,
-            zorder=7,
-            label="Active Pad",
-        )
-        (self._arm_l_line,) = self.ax.plot(
-            [], [], "-", color="#60a5fa", linewidth=3.2, zorder=8, label="Left Chain"
-        )
-        (self._arm_r_line,) = self.ax.plot(
-            [], [], "-", color="#f87171", linewidth=3.2, zorder=8, label="Right Chain"
-        )
+
+        if skipped_pads:
+            arr_s = np.asarray(skipped_pads, dtype=float)
+            self.ax.scatter(
+                arr_s[:, 0],
+                arr_s[:, 1],
+                s=44,
+                marker="x",
+                color="#ef4444",
+                linewidths=1.5,
+                zorder=6,
+                label=f"Skipped ({len(skipped_pads)})",
+            )
+        else:
+            self.ax.scatter(
+                empty_xy[:, 0],
+                empty_xy[:, 1],
+                s=44,
+                marker="x",
+                color="#ef4444",
+                linewidths=1.5,
+                zorder=6,
+                label="Skipped",
+            )
+
+        hx, hy = cfg.HOME_END_EFFECTOR_IK_XY_MM
+        self.ax.scatter([hx], [hy], s=105, marker="*", color="#c084fc", zorder=6, label="Home")
+
+        # Dynamic 5-bar linkage arms, elbows, and probe marker
+        (self._arm_l_line,) = self.ax.plot([], [], "-", color="#60a5fa", linewidth=3.0, zorder=8)
+        (self._arm_r_line,) = self.ax.plot([], [], "-", color="#f87171", linewidth=3.0, zorder=8)
         self._elbow_scatter = self.ax.scatter(
             empty_xy[:, 0],
             empty_xy[:, 1],
-            s=52,
+            s=48,
             color="#e2e8f0",
             edgecolors="#0f172a",
             linewidths=1.0,
             zorder=9,
         )
         (self._probe_marker,) = self.ax.plot(
-            [], [], "o", color="#22d3ee", markeredgecolor="#0f172a", markersize=9.5, zorder=10
+            [], [], "o", color="#22d3ee", markeredgecolor="#0f172a", markersize=9.0, zorder=10
         )
 
+        self._hover_text = self.ax.text(
+            0.98,
+            0.02,
+            "",
+            transform=self.ax.transAxes,
+            ha="right",
+            va="bottom",
+            fontsize=7.8,
+            color="#94a3b8",
+            zorder=11,
+        )
+
+        # Single-row 5-item legend tucked cleanly below the axes
         self._legend = self.ax.legend(
             loc="upper center",
-            bbox_to_anchor=(0.5, -0.125),
-            ncol=4,
-            fontsize=7.6,
-            facecolor="#161b26",
-            edgecolor="#2a3446",
+            bbox_to_anchor=(0.5, -0.095),
+            ncol=5,
+            fontsize=7.8,
+            facecolor="#151c28",
+            edgecolor="#263245",
             labelcolor="#cbd5e1",
-            framealpha=0.96,
-            columnspacing=1.1,
-            handletextpad=0.45,
-            borderpad=0.5,
+            framealpha=0.95,
+            columnspacing=1.2,
+            handletextpad=0.4,
+            borderpad=0.4,
         )
         self.ax.set_title(
-            f"Wafer Y={wafer_center_y_mm:.1f} mm | Chamber Y={chamber_center_y_mm:.1f} mm",
-            color="#f1f5f9",
-            fontsize=10.5,
+            f"300 mm Wafer Map · Wafer Y = {wafer_center_y_mm:.1f} mm · Chamber Y = {chamber_center_y_mm:.1f} mm",
+            color="#e2e8f0",
+            fontsize=9.5,
+            fontweight="bold",
             pad=8,
         )
         self.draw_idle()
 
     def update_pose(self, telemetry: TelemetrySnapshot, *, force: bool = False) -> bool:
-        """Incrementally update live 5-bar arm, probe marker, and pad status artists.
-
-        Returns True if artists were updated/redrawn, False if throttled.
-        """
+        """Incrementally update live 5-bar arm, probe marker, and pad status artists."""
         if self._arm_l_line is None or self._arm_r_line is None:
             return False
 
@@ -271,7 +320,7 @@ class WaferCanvas(FigureCanvasQTAgg):
             return False
         self._last_draw_s = now_s
 
-        half_d = fw_cfg.D_MM * 0.5
+        half_d = cfg.D_MM * 0.5
         px, py = telemetry.x_mm, telemetry.y_mm
         eLx, eLy = telemetry.elbow_l
         eRx, eRy = telemetry.elbow_r
@@ -290,7 +339,6 @@ class WaferCanvas(FigureCanvasQTAgg):
                 self._probe_marker.set_markerfacecolor("#22d3ee")
                 self._probe_marker.set_markersize(9.0)
 
-        # Update completed & active pad highlights incrementally
         completed_pts = [
             self._planned_pads[idx - 1]
             for idx in telemetry.completed_pads
@@ -312,6 +360,18 @@ class WaferCanvas(FigureCanvasQTAgg):
 
         self.draw_idle()
         return True
+
+    def _on_mouse_move(self, event) -> None:
+        if self._hover_text is None:
+            return
+        if event.inaxes != self.ax or event.xdata is None or event.ydata is None:
+            if self._hover_text.get_text():
+                self._hover_text.set_text("")
+                self.draw_idle()
+            return
+        hint = " (click to toggle)" if self._custom_mode else ""
+        self._hover_text.set_text(f"({event.xdata:6.1f}, {event.ydata:5.1f}) mm{hint}")
+        self.draw_idle()
 
     def _on_mouse_press(self, event) -> None:
         if not self._custom_mode or event.inaxes != self.ax or event.button != 1:

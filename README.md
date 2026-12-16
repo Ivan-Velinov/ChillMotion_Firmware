@@ -48,7 +48,7 @@ See [docs/gui_quickstart.md](docs/gui_quickstart.md) for the live Arduino Uno + 
 .venv/bin/python -m chillmotion.gcode --demo --dry-run -o /tmp/demo_job.gcode
 
 # Verify desktop GUI offscreen startup & safe defaults
-.venv/bin/python -m gui.prober_gui --check-only
+.venv/bin/python -m gui.app --check-only
 ```
 
 ---

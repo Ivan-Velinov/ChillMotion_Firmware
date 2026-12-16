@@ -16,7 +16,7 @@ dependencies = [
 ]
 
 [project.scripts]
-chillmotion-gui = "gui.prober_gui:main"
+chillmotion-gui = "gui.app:main"
 chillmotion-gcode = "chillmotion.gcode:main"
 
 [tool.setuptools.packages.find]

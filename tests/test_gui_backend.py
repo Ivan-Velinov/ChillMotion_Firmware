@@ -24,8 +24,8 @@ from chillmotion.presets import (
     build_controller,
     compute_config_metrics,
 )
-from gui.serial_transport import GrblTransport, MockGrblTransport, parse_grbl_status
-from gui.stream_worker import MachineState, StreamSession
+from gui.transport.serial_transport import GrblTransport, MockGrblTransport, parse_grbl_status
+from gui.transport.stream_worker import MachineState, StreamSession
 from simulation.gcode_validator import audit_gcode_program
 
 
@@ -478,100 +478,160 @@ class TestDryRunStreamingAndSafety(unittest.TestCase):
 
 
 class TestOffscreenQtWindow(unittest.TestCase):
-    def test_offscreen_mainwindow_defaults_polish_and_workflow(self) -> None:
+    def test_offscreen_mainwindow_defaults_polish_zero_clipping_and_workflow(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         import re
-        from PySide6.QtWidgets import QApplication, QGroupBox
-        from gui.prober_gui import ProberMainWindow
+        from PySide6.QtCore import QLocale
+        from PySide6.QtWidgets import QApplication, QGroupBox, QPushButton
+        from gui.main_window import ProberMainWindow
+        from gui.theme import apply_app_theme
 
+        QLocale.setDefault(QLocale.c())
         app = QApplication.instance() or QApplication([])
+        apply_app_theme(app)
         win = ProberMainWindow()
         try:
-            # 1. Zero unescaped single '&' mnemonic bugs in tabs or group boxes
+            # 1. Zero unescaped single '&' mnemonic bugs in tabs, group boxes, or buttons
             single_amp = re.compile(r"(?<!&)&(?!&)")
             for idx in range(win.left_tabs.count()):
                 tab_txt = win.left_tabs.tabText(idx)
                 self.assertIsNone(single_amp.search(tab_txt), f"Unescaped '&' in tab: {tab_txt!r}")
             for gb in win.findChildren(QGroupBox):
-                gb_txt = gb.title()
-                self.assertIsNone(single_amp.search(gb_txt), f"Unescaped '&' in QGroupBox: {gb_txt!r}")
+                self.assertIsNone(single_amp.search(gb.title()), f"Unescaped '&' in QGroupBox: {gb.title()!r}")
+            for btn in win.findChildren(QPushButton):
+                self.assertIsNone(single_amp.search(btn.text()), f"Unescaped '&' in QPushButton: {btn.text()!r}")
 
-            # 2. Honest initial Disconnected state & safe defaults
-            self.assertTrue(win.dry_run_chk.isChecked())
+            # 2. Zero raw GRBL protocol jargon on primary Operate buttons
+            raw_jargon = ("G92", "M3 S0", "M3 S90", "$110", "$120", "$1=255", "(!)", "(~)", "$X")
+            for btn in win.operator_panel.findChildren(QPushButton):
+                for token in raw_jargon:
+                    self.assertNotIn(token, btn.text(), f"Raw GRBL jargon {token!r} in Operate button {btn.text()!r}")
+            for btn in win.top_bar.findChildren(QPushButton):
+                for token in raw_jargon:
+                    self.assertNotIn(token, btn.text(), f"Raw GRBL jargon {token!r} in TopBar button {btn.text()!r}")
+
+            # 3. Honest initial Disconnected state, C-locale decimals, and hidden console input
+            self.assertTrue(win.top_bar.is_dry_run)
             self.assertAlmostEqual(win.config.gear_ratio, 1.0, places=6)
-            self.assertEqual(win.telem_xy_lbl.text().strip(), "0.00, 137.37 mm")
-            self.assertEqual(win.telem_angles_lbl.text().strip(), "0.00° / 180.00°")
-            self.assertEqual(win.telem_coils_lbl.text(), "N/A")
-            self.assertEqual(win.telem_home_lbl.text(), "N/A")
-            self.assertFalse(win.start_btn.isEnabled())
-            self.assertIn("Connect", win.start_btn.toolTip())
-            self.assertFalse(win.custom_tools_widget.isVisible())
-            self.assertFalse(win.console_log.isVisible())
-            self.assertEqual(win.mode_stack.currentIndex(), 0)
+            self.assertEqual(win.telemetry_strip.xy_lbl.text(), "—")
+            self.assertEqual(win.telemetry_strip.angles_lbl.text(), "—")
+            self.assertEqual(win.telemetry_strip.gamma_lbl.text(), "—")
+            self.assertEqual(win.telemetry_strip.hw_state_lbl.text(), "Offline")
+            self.assertFalse(win.operator_panel.start_btn.isEnabled())
+            self.assertFalse(win.operator_panel.custom_tools_widget.isVisible())
+            self.assertFalse(win.console_drawer.is_expanded)
+            self.assertFalse(win.console_drawer.raw_cmd_edit.isVisible())
+            self.assertIn(".", win.operator_panel.jog_y_spin.text())
+            self.assertNotIn(",", win.operator_panel.jog_y_spin.text())
 
-            # 3. Top bar vertical height stays fixed across Dry-Run <-> Live Hardware toggle
+            # 4. Zero horizontal or vertical clipping at BOTH 1366x768 and 1440x860 across both tabs
             win.show()
-            app.processEvents()
-            h_dry = win.connection_bar.height()
-            win.live_hw_btn.setChecked(True)
-            app.processEvents()
-            self.assertEqual(win.mode_stack.currentIndex(), 1)
-            self.assertEqual(win.connection_bar.height(), h_dry)
-            win.dry_run_chk.setChecked(True)
-            app.processEvents()
-            self.assertEqual(win.connection_bar.height(), h_dry)
+            for w_px, h_px in ((1366, 768), (1440, 860)):
+                win.resize(w_px, h_px)
+                app.processEvents()
+                # Top bar fits cleanly without horizontal overflow
+                self.assertLessEqual(
+                    win.top_bar.minimumSizeHint().width(),
+                    win.top_bar.width(),
+                    f"Top bar overflows horizontally at {w_px}x{h_px}",
+                )
+                # Operate tab fits inside viewport with zero horizontal/vertical clipping
+                win.left_tabs.setCurrentIndex(0)
+                app.processEvents()
+                op_vp = win.operate_scroll.viewport().size()
+                op_hint = win.operator_panel.sizeHint()
+                self.assertLessEqual(
+                    op_hint.width(),
+                    op_vp.width(),
+                    f"Operate tab clips horizontally at {w_px}x{h_px}: {op_hint.width()} > {op_vp.width()}",
+                )
+                self.assertLessEqual(
+                    op_hint.height(),
+                    op_vp.height(),
+                    f"Operate tab overflows vertically at {w_px}x{h_px}: {op_hint.height()} > {op_vp.height()}",
+                )
+                # Setup tab fits inside viewport with zero horizontal/vertical clipping
+                win.left_tabs.setCurrentIndex(1)
+                app.processEvents()
+                su_vp = win.setup_scroll.viewport().size()
+                su_hint = win.tuning_panel.sizeHint()
+                self.assertLessEqual(
+                    su_hint.width(),
+                    su_vp.width(),
+                    f"Setup tab clips horizontally at {w_px}x{h_px}: {su_hint.width()} > {su_vp.width()}",
+                )
+                self.assertLessEqual(
+                    su_hint.height(),
+                    su_vp.height(),
+                    f"Setup tab overflows vertically at {w_px}x{h_px}: {su_hint.height()} > {su_vp.height()}",
+                )
 
-            # 4. Console drawer expands & collapses cleanly
-            h_collapsed = win.console_group.height()
-            win._on_toggle_console()
+            win.left_tabs.setCurrentIndex(0)
             app.processEvents()
-            self.assertTrue(win.console_log.isVisible())
-            self.assertGreater(win.console_group.maximumHeight(), h_collapsed)
-            win._on_toggle_console()
-            app.processEvents()
-            self.assertFalse(win.console_log.isVisible())
-            self.assertEqual(win.console_group.maximumHeight(), win._CONSOLE_COLLAPSED_H)
 
-            # 5. Slider <-> spinbox sync without feedback loop + live summary update
-            win.speed_slider.setValue(1200)
+            # 5. Top bar vertical height stays fixed across Dry-Run <-> Live Hardware toggle
+            h_dry = win.top_bar.height()
+            win.top_bar.live_hw_btn.setChecked(True)
             app.processEvents()
-            self.assertAlmostEqual(win.speed_spin.value(), 1200.0, places=3)
-            self.assertIn("1200.0", win.sum_feed_val.text())
+            self.assertEqual(win.top_bar.mode_stack.currentIndex(), 1)
+            self.assertEqual(win.top_bar.height(), h_dry)
+            win.top_bar.dry_run_btn.setChecked(True)
+            app.processEvents()
+            self.assertEqual(win.top_bar.height(), h_dry)
 
-            # 6. Incremental canvas updates reuse exact Line2D artists & legend sits below axes
-            arm_l_id = id(win.canvas._arm_l_line)
+            # 6. Console drawer expands & collapses cleanly (hiding raw input when collapsed)
+            h_collapsed = win.console_drawer.height()
+            win.toggle_console()
+            app.processEvents()
+            self.assertTrue(win.console_drawer.is_expanded)
+            self.assertTrue(win.console_drawer.raw_cmd_edit.isVisible())
+            self.assertGreater(win.console_drawer.maximumHeight(), h_collapsed)
+            win.toggle_console()
+            app.processEvents()
+            self.assertFalse(win.console_drawer.is_expanded)
+            self.assertFalse(win.console_drawer.raw_cmd_edit.isVisible())
+            self.assertEqual(win.console_drawer.maximumHeight(), win.console_drawer.COLLAPSED_HEIGHT)
+
+            # 7. Slider <-> spinbox sync without feedback loop + live health summary update
+            win.tuning_panel.speed_slider.setValue(1200)
+            app.processEvents()
+            self.assertAlmostEqual(win.tuning_panel.speed_spin.value(), 1200.0, places=3)
+            self.assertAlmostEqual(win.config.max_speed_deg_min, 1200.0, places=3)
+
+            # 8. Incremental canvas updates reuse artists + streamlined 5-item legend below axes
+            arm_id = win.canvas.arm_artist_id
             snap = win.session.snapshot()
             self.assertTrue(win.canvas.update_pose(snap, force=True))
-            self.assertEqual(id(win.canvas._arm_l_line), arm_l_id)
-            win.canvas.draw()
-            renderer = win.canvas.fig.canvas.get_renderer()
-            leg_bbox = win.canvas._legend.get_window_extent(renderer)
-            ax_bbox = win.canvas.ax.get_window_extent(renderer)
-            self.assertLessEqual(leg_bbox.y1, ax_bbox.y0 + 1.0, "Legend must sit below plot axes!")
+            self.assertEqual(win.canvas.arm_artist_id, arm_id)
+            self.assertEqual(win.canvas.legend_item_count, 5)
+            self.assertTrue(win.canvas.legend_is_below_axes(), "Legend must sit below plot axes!")
 
-            # 7. Custom pattern click-to-toggle pad & Connect -> Set Home (G92) -> Start workflow
-            win.pattern_combo.setCurrentText(PatternType.CUSTOM.value)
+            # 9. Custom pattern click-to-toggle pad & Connect -> Zero Home -> Start workflow
+            win.operator_panel.set_pattern_name(PatternType.CUSTOM.value)
             app.processEvents()
-            self.assertTrue(win.custom_tools_widget.isVisible())
-            win._on_canvas_pad_clicked(0.0, 204.3)
-            self.assertEqual(len(win._current_pattern.waypoints), 1)
-            win._on_canvas_pad_clicked(0.0, 204.3)
-            self.assertEqual(len(win._current_pattern.waypoints), 0)
+            self.assertTrue(win.operator_panel.custom_tools_widget.isVisible())
+            win.toggle_custom_pad(0.0, 204.3)
+            self.assertEqual(win.planned_pad_count, 1)
+            win.toggle_custom_pad(0.0, 204.3)
+            self.assertEqual(win.planned_pad_count, 0)
 
-            win.pattern_combo.setCurrentText(PatternType.FIVE_POINT_CAL.value)
-            win._on_connect_clicked()
+            win.operator_panel.set_pattern_name(PatternType.FIVE_POINT_CAL.value)
+            win.connect_or_disconnect()
             app.processEvents()
-            self.assertTrue(win.set_home_btn.isEnabled())
-            self.assertFalse(win.start_btn.isEnabled())  # Must Set Home (G92) first!
-            self.assertFalse(win.deploy_btn.isEnabled())  # Must Set Home (G92) before deploying probe!
-            win._on_set_home_clicked()
+            self.assertTrue(win.operator_panel.zero_home_btn.isEnabled())
+            self.assertFalse(win.operator_panel.start_btn.isEnabled())   # Must Zero Home first!
+            self.assertFalse(win.operator_panel.deploy_btn.isEnabled())  # Must Zero Home before deploy!
+            self.assertEqual(win.telemetry_strip.xy_lbl.text(), "Unhomed")
+
+            win.zero_home()
             app.processEvents()
-            self.assertTrue(win.start_btn.isEnabled())
-            self.assertTrue(win.deploy_btn.isEnabled())
-            self.assertEqual(win.telem_home_lbl.text(), "HOMED (G92)")
-            self.assertEqual(win.telem_coils_lbl.text(), "LOCKED ($1=255)")
-            self.assertIn("remove alignment jig", win.progress_lbl.text().lower())
-            self.assertIn("remove alignment straightedge/clip", win.console_log.toPlainText().lower())
+            self.assertTrue(win.operator_panel.start_btn.isEnabled())
+            self.assertTrue(win.operator_panel.deploy_btn.isEnabled())
+            self.assertEqual(win.telemetry_strip.xy_lbl.text().strip(), "0.00, 137.37 mm")
+            self.assertEqual(win.telemetry_strip.angles_lbl.text().strip(), "0.00° / 180.00°")
+            self.assertEqual(win.telemetry_strip.hw_state_lbl.text(), "Homed · Coils Locked")
+            self.assertIn("remove alignment clip", win.operator_panel.readiness_lbl.text().lower())
+            self.assertIn("remove alignment straightedge/clip", win.console_drawer.log_text().lower())
         finally:
             win.close()
 
