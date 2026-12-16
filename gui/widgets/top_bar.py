@@ -62,14 +62,14 @@ class TopCommandBar(QFrame):
         seg_row.addWidget(self.live_hw_btn)
         layout.addLayout(seg_row)
 
-        # Contextual Mode Controls (transparent QStackedWidget — zero stray border)
+        # Contextual Mode Controls (scoped object names — zero QSS cascade onto child buttons/combos)
         self.mode_stack = QStackedWidget()
+        self.mode_stack.setObjectName("modeStack")
         self.mode_stack.setFixedHeight(32)
         self.mode_stack.setFrameShape(QFrame.Shape.NoFrame)
-        self.mode_stack.setStyleSheet("background: transparent; border: none;")
 
         dry_page = QWidget()
-        dry_page.setStyleSheet("background: transparent;")
+        dry_page.setObjectName("modePage")
         dry_lay = QHBoxLayout(dry_page)
         dry_lay.setContentsMargins(2, 0, 2, 0)
         dry_lay.setSpacing(10)
@@ -83,21 +83,26 @@ class TopCommandBar(QFrame):
         dry_lay.addStretch(1)
 
         live_page = QWidget()
-        live_page.setStyleSheet("background: transparent;")
+        live_page.setObjectName("modePage")
         live_lay = QHBoxLayout(live_page)
         live_lay.setContentsMargins(2, 0, 2, 0)
         live_lay.setSpacing(6)
         port_lbl = QLabel("Port:")
         port_lbl.setObjectName("mutedText")
         self.port_combo = QComboBox()
-        self.port_combo.setMinimumWidth(185)
+        self.port_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.port_combo.setMinimumContentsLength(26)
+        self.port_combo.setMinimumWidth(270)
         self.refresh_ports_btn = QPushButton("Refresh")
+        self.refresh_ports_btn.setToolTip("Rescan connected USB serial ports.")
         baud_lbl = QLabel("Baud:")
         baud_lbl.setObjectName("mutedText")
         self.baud_combo = QComboBox()
         self.baud_combo.addItems(["115200", "250000", "57600"])
         self.baud_combo.setCurrentText("115200")
-        self.baud_combo.setFixedWidth(84)
+        self.baud_combo.setFixedWidth(86)
         live_lay.addWidget(port_lbl)
         live_lay.addWidget(self.port_combo)
         live_lay.addWidget(self.refresh_ports_btn)
@@ -178,7 +183,7 @@ class TopCommandBar(QFrame):
     def set_ports(self, ports: list[tuple[str, str]]) -> None:
         self.port_combo.clear()
         if not ports:
-            self.port_combo.addItem("No serial ports found", userData="")
+            self.port_combo.addItem("No USB serial ports found", userData="")
         else:
             for dev, label in ports:
                 self.port_combo.addItem(label, userData=dev)

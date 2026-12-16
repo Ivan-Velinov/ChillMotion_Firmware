@@ -102,6 +102,10 @@ QFrame#topBar {{
     border: 1px solid {COLORS["border"]};
     border-radius: 8px;
 }}
+QStackedWidget#modeStack, QWidget#modePage {{
+    background: transparent;
+    border: none;
+}}
 QFrame#card, QFrame#kpiCard, QFrame#consoleBar {{
     background-color: {COLORS["bg_surface"]};
     border: 1px solid {COLORS["border"]};

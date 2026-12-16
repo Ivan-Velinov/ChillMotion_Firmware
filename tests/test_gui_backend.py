@@ -24,7 +24,12 @@ from chillmotion.presets import (
     build_controller,
     compute_config_metrics,
 )
-from gui.transport.serial_transport import GrblTransport, MockGrblTransport, parse_grbl_status
+from gui.transport.serial_transport import (
+    GrblTransport,
+    MockGrblTransport,
+    filter_and_sort_serial_ports,
+    parse_grbl_status,
+)
 from gui.transport.stream_worker import MachineState, StreamSession
 from simulation.gcode_validator import audit_gcode_program
 
@@ -186,6 +191,22 @@ class TestDryRunStreamingAndSafety(unittest.TestCase):
         bad2, wco_bad2 = parse_grbl_status("<Idle|MPos:nan,inf,0.0>", wco1)
         self.assertIsNone(bad2)
         self.assertEqual(wco_bad2, wco1)
+
+    def test_serial_port_filter_hides_bluetooth_and_prioritizes_arduino(self) -> None:
+        raw = [
+            ("/dev/cu.Bluetooth-Incoming-Port", "n/a"),
+            ("/dev/cu.debug-console", "n/a"),
+            ("/dev/cu.usbserial-1410", "USB Serial"),
+            ("/dev/cu.usbmodem1101", "Arduino Uno"),
+            ("/dev/ttyS0", "Generic"),
+        ]
+        filtered = filter_and_sort_serial_ports(raw)
+        devices = [d for d, _ in filtered]
+        self.assertNotIn("/dev/cu.Bluetooth-Incoming-Port", devices)
+        self.assertNotIn("/dev/cu.debug-console", devices)
+        self.assertEqual(devices[0], "/dev/cu.usbmodem1101")
+        self.assertEqual(devices[1], "/dev/cu.usbserial-1410")
+        self.assertEqual(devices[-1], "/dev/ttyS0")
 
     def test_query_settings_on_connect_and_write_only_mismatched_eeprom(self) -> None:
         cfg_bench = ProberConfig(dwell_mode="custom", custom_dwell_s=0.5, settle_time_s=0.05, post_dwell_hold_s=0.05)

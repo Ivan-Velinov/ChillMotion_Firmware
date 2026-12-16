@@ -167,7 +167,7 @@ class ProberMainWindow(QMainWindow):
         # Top Command Bar
         self.top_bar.dry_run_toggled.connect(self._on_dry_run_toggled)
         self.top_bar.fast_forward_toggled.connect(self._on_fast_fwd_toggled)
-        self.top_bar.refresh_ports_requested.connect(self.refresh_ports)
+        self.top_bar.refresh_ports_requested.connect(lambda: self.refresh_ports(announce=True))
         self.top_bar.connect_clicked.connect(self.connect_or_disconnect)
         self.top_bar.clear_fault_clicked.connect(self.clear_fault)
         self.top_bar.estop_clicked.connect(self.emergency_stop)
@@ -207,8 +207,17 @@ class ProberMainWindow(QMainWindow):
     # -------------------------------------------------------------------------
     # PUBLIC OPERATOR ACTIONS (also used cleanly by tests)
     # -------------------------------------------------------------------------
-    def refresh_ports(self) -> None:
-        self.top_bar.set_ports(list_serial_ports())
+    def refresh_ports(self, *, announce: bool = False) -> None:
+        ports = list_serial_ports()
+        self.top_bar.set_ports(ports)
+        if announce:
+            if ports:
+                names = ", ".join(dev for dev, _ in ports)
+                self.console_drawer.append_line(f"[PORTS] Found {len(ports)} port(s): {names}")
+            else:
+                self.console_drawer.append_line(
+                    "[PORTS] No USB serial ports found (plug in Arduino Uno and click Refresh)."
+                )
 
     def connect_or_disconnect(self) -> None:
         if self._latest_telemetry.state not in (MachineState.DISCONNECTED, MachineState.CONNECTING):

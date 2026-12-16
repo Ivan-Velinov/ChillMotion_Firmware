@@ -39,13 +39,48 @@ class GrblStatus:
     raw: str
 
 
+_IGNORED_PORT_TOKENS: tuple[str, ...] = (
+    "bluetooth-incoming-port",
+    "debug-console",
+    "wlan-debug",
+)
+
+
+def _port_sort_key(device: str, description: str) -> tuple[int, str]:
+    """Prioritize likely Arduino / USB-serial adapters above generic ports."""
+    dev_l = device.lower()
+    desc_l = description.lower()
+    if any(tok in desc_l for tok in ("arduino", "ch340", "ch341", "cp210", "ftdi", "usb serial")):
+        return (0, dev_l)
+    if any(tok in dev_l for tok in ("usbmodem", "usbserial", "wchusbserial", "ttyacm", "ttyusb")):
+        return (1, dev_l)
+    return (2, dev_l)
+
+
+def filter_and_sort_serial_ports(
+    raw_ports: list[tuple[str, str]],
+) -> list[tuple[str, str]]:
+    """Filter non-hardware macOS virtual ports and sort USB/Arduino ports first."""
+    kept: list[tuple[str, str]] = []
+    for device, desc in raw_ports:
+        dev_l = device.lower()
+        if any(tok in dev_l for tok in _IGNORED_PORT_TOKENS):
+            continue
+        clean_desc = (desc or "").strip()
+        label = (
+            f"{device} — {clean_desc}"
+            if clean_desc and clean_desc.lower() not in ("n/a", dev_l)
+            else device
+        )
+        kept.append((device, label))
+    kept.sort(key=lambda item: _port_sort_key(item[0], item[1]))
+    return kept
+
+
 def list_serial_ports() -> list[tuple[str, str]]:
-    """Return list of `(device, description)` pairs for available COM/serial ports."""
-    ports: list[tuple[str, str]] = []
-    for p in list_ports.comports():
-        desc = p.description or p.device
-        ports.append((p.device, f"{p.device} — {desc}"))
-    return sorted(ports, key=lambda item: item[0])
+    """Return prioritized `(device, label)` pairs for available USB/COM serial ports."""
+    raw = [(p.device, p.description or "") for p in list_ports.comports()]
+    return filter_and_sort_serial_ports(raw)
 
 
 def parse_grbl_status(
