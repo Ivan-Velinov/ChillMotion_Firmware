@@ -30,7 +30,11 @@ LAYOUT_PRESETS: dict[str, tuple[str, float, float]] = {
 }
 
 GEAR_RATIO_OPTIONS: tuple[float, ...] = (1.0, 3.0, 4.0, 5.0, 6.0)
-MICROSTEPPING_OPTIONS: tuple[int, ...] = (16, 32)
+MICROSTEPPING_OPTIONS: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128)
+START_POSE_OPTIONS: dict[str, str] = {
+    "base_bar": "Stacked Base Bar (0, 137.37 mm)",
+    "wafer_center": "Wafer Center (0, Wafer Y)",
+}
 UNO_MAX_STEP_RATE_HZ: float = cfg.ARDUINO_UNO_GRBL_MAX_STEP_HZ
 SPEC_MAX_POS_ERROR_MM: float = cfg.SPEC_MAX_POS_ERROR_MM
 
@@ -59,6 +63,8 @@ class ProberConfig:
     chamber_center_y_mm: float = cfg.CHAMBER_CENTER_Y_MM
     gear_ratio: float = cfg.GEAR_RATIO
     microstepping: int = cfg.MICROSTEPPING
+    start_pose: str = "base_bar"
+    scurve_ramp: bool = cfg.SCURVE_ENABLED
     release_at_end: bool = False
 
     def validate(self) -> None:
@@ -87,6 +93,15 @@ class ProberConfig:
             raise ValueError("WAFER_CENTER_Y must be between 140.0 and 230.0 mm.")
         if not (50.0 <= self.chamber_center_y_mm <= 180.0):
             raise ValueError("CHAMBER_CENTER_Y must be between 50.0 and 180.0 mm.")
+        if self.start_pose not in START_POSE_OPTIONS:
+            raise ValueError(f"Unsupported start_pose: {self.start_pose!r}")
+
+    @property
+    def start_pose_xy_mm(self) -> tuple[float, float]:
+        """Return the active Cartesian (X, Y) start/home pose in mm."""
+        if self.start_pose == "wafer_center":
+            return (cfg.WAFER_CENTER_X_MM, float(self.wafer_center_y_mm))
+        return cfg.HOME_END_EFFECTOR_IK_XY_MM
 
     @property
     def active_dwell_s(self) -> float:
@@ -214,6 +229,7 @@ def build_controller(config: ProberConfig) -> GrblGcodeController:
         dwell_s_override=dwell_override,
         chamber_center_y_mm=config.chamber_center_y_mm,
         speed_scale=config.speed_scale_pct / 100.0,
+        scurve_ramp=config.scurve_ramp,
     )
 
 

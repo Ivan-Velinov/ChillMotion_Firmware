@@ -25,6 +25,7 @@ class OperatorPanel(QWidget):
     """Guided top-to-bottom operator control rail (zero GRBL jargon on primary controls)."""
 
     zero_home_clicked = Signal()
+    go_home_clicked = Signal()
     pattern_changed = Signal(str)
     export_gcode_clicked = Signal()
     clear_custom_clicked = Signal()
@@ -33,6 +34,7 @@ class OperatorPanel(QWidget):
     start_clicked = Signal()
     pause_resume_clicked = Signal()
     stop_safely_clicked = Signal()
+    stop_release_clicked = Signal()
     retract_clicked = Signal()
     deploy_clicked = Signal()
     jog_requested = Signal(float, float)
@@ -42,6 +44,8 @@ class OperatorPanel(QWidget):
         self._is_paused: bool = False
         self._planned_pad_count: int = 0
         self._just_homed_hint: bool = False
+        self._start_pose: str = "base_bar"
+        self._wafer_y_mm: float = cfg.WAFER_CENTER_Y_MM
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
@@ -70,13 +74,22 @@ class OperatorPanel(QWidget):
         self.readiness_lbl.setStyleSheet("color: #cbd5e1; font-size: 8.6pt;")
         r_lay.addWidget(self.readiness_lbl)
 
+        home_row = QHBoxLayout()
+        home_row.setSpacing(6)
         self.zero_home_btn = QPushButton("Zero Home")
         self.zero_home_btn.setToolTip(
             f"Syncs GRBL home origin (G92) to stacked base-bar datum "
             f"({cfg.IK_HOME_ANGLE_LEFT_DEG:.1f}°, {cfg.IK_HOME_ANGLE_RIGHT_DEG:.1f}°). "
             "Remove alignment clip before moving."
         )
-        r_lay.addWidget(self.zero_home_btn)
+        self.go_home_btn = QPushButton("Go to Home")
+        self.go_home_btn.setToolTip(
+            "Retract Z-probe and move smoothly back to the configured home/start pose."
+        )
+        self.go_home_btn.setEnabled(False)
+        home_row.addWidget(self.zero_home_btn, stretch=1)
+        home_row.addWidget(self.go_home_btn, stretch=1)
+        r_lay.addLayout(home_row)
         layout.addWidget(self.readiness_card)
 
         # ------------------------------------------------------------------
@@ -119,7 +132,10 @@ class OperatorPanel(QWidget):
         c_lay.addWidget(hint)
         c_btns = QHBoxLayout()
         c_btns.setSpacing(6)
-        self.clear_custom_btn = QPushButton("Clear")
+        self.clear_custom_btn = QPushButton("Reset Path")
+        self.clear_custom_btn.setToolTip(
+            "Clear all selected/imported pads and reset the custom probe path."
+        )
         self.load_csv_btn = QPushButton("Import CSV")
         self.save_csv_btn = QPushButton("Export CSV")
         c_btns.addWidget(self.clear_custom_btn)
@@ -158,6 +174,13 @@ class OperatorPanel(QWidget):
         sec_row.addWidget(self.pause_resume_btn, stretch=1)
         sec_row.addWidget(self.stop_safely_btn, stretch=1)
         j_lay.addLayout(sec_row)
+
+        self.stop_release_btn = QPushButton("Stop && Release Motors")
+        self.stop_release_btn.setObjectName("clearFaultBtn")
+        self.stop_release_btn.setToolTip(
+            f"Immediately stop motion, clear all queued G-code (0x18), and de-energize stepper coils ($1={cfg.GRBL_POST_HOLD_IDLE_MS})."
+        )
+        j_lay.addWidget(self.stop_release_btn)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
@@ -230,6 +253,7 @@ class OperatorPanel(QWidget):
 
         # Forward signals
         self.zero_home_btn.clicked.connect(self.zero_home_clicked.emit)
+        self.go_home_btn.clicked.connect(self.go_home_clicked.emit)
         self.pattern_combo.currentTextChanged.connect(self._on_pattern_selected)
         self.export_gcode_btn.clicked.connect(self.export_gcode_clicked.emit)
         self.clear_custom_btn.clicked.connect(self.clear_custom_clicked.emit)
@@ -238,6 +262,7 @@ class OperatorPanel(QWidget):
         self.start_btn.clicked.connect(self.start_clicked.emit)
         self.pause_resume_btn.clicked.connect(self.pause_resume_clicked.emit)
         self.stop_safely_btn.clicked.connect(self.stop_safely_clicked.emit)
+        self.stop_release_btn.clicked.connect(self.stop_release_clicked.emit)
         self.retract_btn.clicked.connect(self.retract_clicked.emit)
         self.deploy_btn.clicked.connect(self.deploy_clicked.emit)
         self.jog_btn.clicked.connect(
@@ -263,6 +288,27 @@ class OperatorPanel(QWidget):
 
     def set_just_homed_hint(self, active: bool) -> None:
         self._just_homed_hint = active
+
+    def set_start_pose_mode(self, start_pose: str, wafer_y_mm: float) -> None:
+        self._start_pose = start_pose
+        self._wafer_y_mm = float(wafer_y_mm)
+        if start_pose == "wafer_center":
+            self.zero_home_btn.setToolTip(
+                f"Syncs GRBL home origin (G92) to wafer center (0.0, {self._wafer_y_mm:.1f} mm) "
+                "in crossed-arm pose."
+            )
+            self.go_home_btn.setToolTip(
+                f"Retract Z-probe and move smoothly to wafer center (0.0, {self._wafer_y_mm:.1f} mm)."
+            )
+        else:
+            self.zero_home_btn.setToolTip(
+                f"Syncs GRBL home origin (G92) to stacked base-bar datum "
+                f"({cfg.IK_HOME_ANGLE_LEFT_DEG:.1f}°, {cfg.IK_HOME_ANGLE_RIGHT_DEG:.1f}°). "
+                "Remove alignment clip before moving."
+            )
+            self.go_home_btn.setToolTip(
+                "Retract Z-probe and move smoothly to stacked base-bar home (0.0, 137.37 mm)."
+            )
 
     def update_pattern_summary(self, pattern: PatternResult, *, is_streaming: bool, est_s: float) -> None:
         self._planned_pad_count = len(pattern.waypoints)
@@ -311,7 +357,9 @@ class OperatorPanel(QWidget):
             tag = "RE-HOME REQ" if snap.requires_rehome else "UNHOMED"
             set_badge(self.home_badge, tag, "#3b240b", "#fbbf24", "#b45309")
             self.readiness_lbl.setText(
-                "Align both lower arms over the base bar, then click Zero Home."
+                f"Position probe at wafer center (0.0, {self._wafer_y_mm:.1f} mm), then click Zero Home."
+                if self._start_pose == "wafer_center"
+                else "Align both lower arms over the base bar, then click Zero Home."
             )
             self.zero_home_btn.setEnabled(idle)
             repolish(self.zero_home_btn, "warnBtn" if idle else "")
@@ -335,6 +383,7 @@ class OperatorPanel(QWidget):
             repolish(self.zero_home_btn, "")
 
         # 2. Job controls
+        self.go_home_btn.setEnabled(ready_to_move)
         self.start_btn.setEnabled(ready_to_move and self._planned_pad_count > 0)
         if not connected:
             self.start_btn.setToolTip("Connect the controller first.")
@@ -359,6 +408,7 @@ class OperatorPanel(QWidget):
         repolish(self.pause_resume_btn, "primaryBtn" if self._is_paused else "")
 
         self.stop_safely_btn.setEnabled(streaming and st != MachineState.STOPPING)
+        self.stop_release_btn.setEnabled(connected)
 
         # 3. Progress readout
         if streaming or not connected or snap.requires_rehome:

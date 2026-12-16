@@ -171,9 +171,14 @@ def generate_pattern(
 def get_home_anchor(
     chamber_center_y_mm: float = cfg.CHAMBER_CENTER_Y_MM,
     fallback: tuple[float, float] | None = None,
+    home_xy: tuple[float, float] | None = None,
 ) -> tuple[float, float]:
-    """Return CAD home pose if valid in the active chamber, else ``fallback``."""
-    home = cfg.HOME_END_EFFECTOR_IK_XY_MM
+    """Return requested home/start pose if valid in the active chamber, else ``fallback``."""
+    home = (
+        cfg.HOME_END_EFFECTOR_IK_XY_MM
+        if home_xy is None
+        else (float(home_xy[0]), float(home_xy[1]))
+    )
     try:
         solve_ik(home[0], home[1], chamber_center_y_mm=chamber_center_y_mm)
         return home
@@ -186,22 +191,32 @@ def get_home_anchor(
 def prepend_home(
     waypoints: Sequence[tuple[float, float]],
     chamber_center_y_mm: float = cfg.CHAMBER_CENTER_Y_MM,
+    home_xy: tuple[float, float] | None = None,
 ) -> tuple[tuple[float, float], ...]:
     """Return ``(home_anchor, *waypoints)`` for ``plan_trajectory(..., return_to_home=True)``."""
     if not waypoints:
         raise ValueError("Pattern has no reachable waypoints to run.")
-    anchor = get_home_anchor(chamber_center_y_mm=chamber_center_y_mm, fallback=waypoints[0])
+    anchor = get_home_anchor(
+        chamber_center_y_mm=chamber_center_y_mm,
+        fallback=waypoints[0],
+        home_xy=home_xy,
+    )
     return (anchor, *((float(px), float(py)) for px, py in waypoints))
 
 
 def wrap_with_home(
     waypoints: Sequence[tuple[float, float]],
     chamber_center_y_mm: float = cfg.CHAMBER_CENTER_Y_MM,
+    home_xy: tuple[float, float] | None = None,
 ) -> tuple[tuple[float, float], ...]:
-    """Prepend and append the CAD home pose (primarily for travel-path visualization)."""
+    """Prepend and append the active start/home pose (primarily for travel-path visualization)."""
     if not waypoints:
         raise ValueError("Pattern has no reachable waypoints to run.")
-    anchor = get_home_anchor(chamber_center_y_mm=chamber_center_y_mm, fallback=waypoints[0])
+    anchor = get_home_anchor(
+        chamber_center_y_mm=chamber_center_y_mm,
+        fallback=waypoints[0],
+        home_xy=home_xy,
+    )
     seq: list[tuple[float, float]] = [anchor]
     for pt in waypoints:
         if not seq or math.hypot(pt[0] - seq[-1][0], pt[1] - seq[-1][1]) > 1e-6:

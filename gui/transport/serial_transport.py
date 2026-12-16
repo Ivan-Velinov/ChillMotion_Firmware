@@ -216,6 +216,8 @@ class PySerialGrblTransport(GrblTransport):
         self.baud = int(baud)
         self.reset_wait_s = float(reset_wait_s)
         self._ser: serial.Serial | None = None
+        self._rx_buf = bytearray()
+        self._rx_lines: deque[str] = deque()
 
     @property
     def is_open(self) -> bool:
@@ -233,12 +235,16 @@ class PySerialGrblTransport(GrblTransport):
         except Exception:
             ser.close()
             raise
+        self._rx_buf.clear()
+        self._rx_lines.clear()
         self._ser = ser
 
     def close(self) -> None:
         with self._write_lock:
             ser = self._ser
             self._ser = None
+            self._rx_buf.clear()
+            self._rx_lines.clear()
             if ser is not None and ser.is_open:
                 ser.close()
 
@@ -258,16 +264,47 @@ class PySerialGrblTransport(GrblTransport):
             self._ser.flush()
 
     def read_line(self, timeout_s: float = 0.02) -> str | None:
+        """Buffer incoming serial bytes and emit ONLY complete '\\n'-terminated lines."""
+        if self._rx_lines:
+            return self._rx_lines.popleft()
+
         ser = self._ser
         if ser is None or not ser.is_open:
             time.sleep(timeout_s)
             return None
-        if ser.timeout != timeout_s:
-            ser.timeout = timeout_s
-        raw = ser.readline()
-        if not raw:
-            return None
-        return raw.decode("ascii", errors="ignore").strip()
+
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while True:
+            waiting = getattr(ser, "in_waiting", 0)
+            if waiting > 0:
+                chunk = ser.read(waiting)
+            else:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    return None
+                if ser.timeout != remaining:
+                    ser.timeout = remaining
+                chunk = ser.read(1)
+                if chunk:
+                    extra = getattr(ser, "in_waiting", 0)
+                    if extra > 0:
+                        chunk += ser.read(extra)
+            if not chunk:
+                return None
+
+            self._rx_buf.extend(chunk)
+            while True:
+                nl_idx = self._rx_buf.find(b"\n")
+                if nl_idx < 0:
+                    break
+                raw_line = bytes(self._rx_buf[:nl_idx])
+                del self._rx_buf[: nl_idx + 1]
+                line = raw_line.decode("ascii", errors="ignore").strip()
+                if line:
+                    self._rx_lines.append(line)
+
+            if self._rx_lines:
+                return self._rx_lines.popleft()
 
 
 @dataclass

@@ -25,6 +25,7 @@ from chillmotion.presets import (
     GEAR_RATIO_OPTIONS,
     LAYOUT_PRESETS,
     MICROSTEPPING_OPTIONS,
+    START_POSE_OPTIONS,
     ProberConfig,
     compute_config_metrics,
 )
@@ -137,21 +138,44 @@ class TuningPanel(QWidget):
         self.gear_combo.setToolTip("Mechanical reduction ratio (updates GRBL $100/$101 steps/deg).")
         self.microstep_combo = QComboBox()
         for ms in MICROSTEPPING_OPTIONS:
-            self.microstep_combo.addItem(f"1/{ms}", userData=ms)
-        self.microstep_combo.setToolTip("Stepper driver microstepping divisor (A4988 max 1/16).")
+            label = "1 (Full)" if ms == 1 else f"1/{ms}"
+            self.microstep_combo.addItem(label, userData=ms)
+        self.microstep_combo.setToolTip("Stepper driver microstepping divisor (A4988 supports 1 to 1/16).")
         drive_row.addWidget(QLabel("Gear:"))
         drive_row.addWidget(self.gear_combo, stretch=1)
         drive_row.addWidget(QLabel("Microstep:"))
         drive_row.addWidget(self.microstep_combo, stretch=1)
         hw_form.addRow("Drive Train:", drive_row)
 
+        self.start_pose_combo = QComboBox()
+        self.start_pose_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.start_pose_combo.setMinimumContentsLength(12)
+        self.start_pose_combo.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        for key, label in START_POSE_OPTIONS.items():
+            self.start_pose_combo.addItem(label, userData=key)
+        self.start_pose_combo.setToolTip(
+            "Physical starting/home datum synced by Zero Home (G92) and used for Return Home."
+        )
+        hw_form.addRow("Start Pose:", self.start_pose_combo)
+
         hw_lay.addLayout(hw_form)
 
-        self.release_end_chk = QCheckBox("Release holding torque at job end")
+        opt_row = QHBoxLayout()
+        opt_row.setSpacing(10)
+        self.release_end_chk = QCheckBox("Release coils at end")
         self.release_end_chk.setToolTip(
             "When enabled, emits $1=25 once after the job completes and returns home."
         )
-        hw_lay.addWidget(self.release_end_chk)
+        self.scurve_chk = QCheckBox("S-Curve Soft Ramp")
+        self.scurve_chk.setToolTip(
+            "Raised-cosine soft-start / soft-stop feedrate ramping on every travel leg to limit jerk and arm vibration."
+        )
+        opt_row.addWidget(self.scurve_chk)
+        opt_row.addWidget(self.release_end_chk)
+        opt_row.addStretch(1)
+        hw_lay.addLayout(opt_row)
         layout.addWidget(hw_card)
 
         # ------------------------------------------------------------------
@@ -319,6 +343,8 @@ class TuningPanel(QWidget):
         self.layout_combo.currentIndexChanged.connect(self._on_layout_changed)
         self.gear_combo.currentIndexChanged.connect(self._on_drive_changed)
         self.microstep_combo.currentIndexChanged.connect(self._on_drive_changed)
+        self.start_pose_combo.currentIndexChanged.connect(self._emit_if_valid)
+        self.scurve_chk.toggled.connect(self._emit_if_valid)
         self.release_end_chk.toggled.connect(self._emit_if_valid)
 
         self.load_preset_btn.clicked.connect(
@@ -377,6 +403,10 @@ class TuningPanel(QWidget):
             idx_ms = self.microstep_combo.findData(cfg_obj.microstepping)
             if idx_ms >= 0:
                 self.microstep_combo.setCurrentIndex(idx_ms)
+            idx_pose = self.start_pose_combo.findData(cfg_obj.start_pose)
+            if idx_pose >= 0:
+                self.start_pose_combo.setCurrentIndex(idx_pose)
+            self.scurve_chk.setChecked(cfg_obj.scurve_ramp)
             self.release_end_chk.setChecked(cfg_obj.release_at_end)
         finally:
             self._syncing = False
@@ -403,6 +433,8 @@ class TuningPanel(QWidget):
             chamber_center_y_mm=float(self.chamber_y_spin.value()),
             gear_ratio=float(self.gear_combo.currentData()),
             microstepping=int(self.microstep_combo.currentData()),
+            start_pose=str(self.start_pose_combo.currentData() or "base_bar"),
+            scurve_ramp=bool(self.scurve_chk.isChecked()),
             release_at_end=bool(self.release_end_chk.isChecked()),
         )
 

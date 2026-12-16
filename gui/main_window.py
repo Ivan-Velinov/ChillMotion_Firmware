@@ -175,6 +175,7 @@ class ProberMainWindow(QMainWindow):
 
         # Operator Panel
         self.operator_panel.zero_home_clicked.connect(self.zero_home)
+        self.operator_panel.go_home_clicked.connect(self.go_home)
         self.operator_panel.pattern_changed.connect(self._on_pattern_changed)
         self.operator_panel.export_gcode_clicked.connect(self._on_export_gcode)
         self.operator_panel.clear_custom_clicked.connect(self._on_clear_custom)
@@ -183,6 +184,7 @@ class ProberMainWindow(QMainWindow):
         self.operator_panel.start_clicked.connect(self.start_job)
         self.operator_panel.pause_resume_clicked.connect(self.pause_or_resume)
         self.operator_panel.stop_safely_clicked.connect(self.stop_safely)
+        self.operator_panel.stop_release_clicked.connect(self.stop_and_release)
         self.operator_panel.retract_clicked.connect(self._on_retract_clicked)
         self.operator_panel.deploy_clicked.connect(self._on_deploy_clicked)
         self.operator_panel.jog_requested.connect(self._on_jog_requested)
@@ -260,6 +262,17 @@ class ProberMainWindow(QMainWindow):
             self.operator_panel.set_just_homed_hint(False)
             QMessageBox.warning(self, "Zero Home Failed", str(exc))
 
+    def go_home(self) -> None:
+        if not self._confirm_live_hardware():
+            return
+        try:
+            self._sync_live_config_and_pattern()
+            self.operator_panel.set_just_homed_hint(False)
+            hx, hy = self.config.start_pose_xy_mm
+            self.session.manual_jog_xy(hx, hy)
+        except Exception as exc:
+            QMessageBox.warning(self, "Go to Home Failed", str(exc))
+
     def start_job(self) -> None:
         if not self._confirm_live_hardware():
             return
@@ -281,6 +294,13 @@ class ProberMainWindow(QMainWindow):
 
     def stop_safely(self) -> None:
         self.session.stop_safely()
+
+    def stop_and_release(self) -> None:
+        try:
+            self.operator_panel.set_just_homed_hint(False)
+            self.session.stop_and_release()
+        except Exception as exc:
+            QMessageBox.warning(self, "Stop & Release Failed", str(exc))
 
     def emergency_stop(self) -> None:
         self.session.emergency_stop()
@@ -324,6 +344,7 @@ class ProberMainWindow(QMainWindow):
     def _on_config_changed(self, new_cfg: ProberConfig) -> None:
         self.config = new_cfg
         self.operator_panel.set_default_jog_y(new_cfg.wafer_center_y_mm)
+        self.operator_panel.set_start_pose_mode(new_cfg.start_pose, new_cfg.wafer_center_y_mm)
         if not self.session.is_streaming:
             self.session.update_config(self.config)
         self._refresh_pattern_preview()
@@ -359,6 +380,7 @@ class ProberMainWindow(QMainWindow):
     def _on_clear_custom(self) -> None:
         self._custom_points.clear()
         self._refresh_pattern_preview()
+        self.console_drawer.append_line("[PATTERN] Reset custom probe path.")
 
     def _on_load_csv(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -408,7 +430,15 @@ class ProberMainWindow(QMainWindow):
         self.operator_panel.update_pattern_summary(
             pat, is_streaming=self.session.is_streaming, est_s=est_s
         )
-        travel = wrap_with_home(pat.waypoints, self.config.chamber_center_y_mm) if pat.waypoints else ()
+        travel = (
+            wrap_with_home(
+                pat.waypoints,
+                self.config.chamber_center_y_mm,
+                home_xy=self.config.start_pose_xy_mm,
+            )
+            if pat.waypoints
+            else ()
+        )
         self.canvas.set_scene(
             wafer_center_y_mm=self.config.wafer_center_y_mm,
             chamber_center_y_mm=self.config.chamber_center_y_mm,
@@ -416,15 +446,32 @@ class ProberMainWindow(QMainWindow):
             planned_pads=pat.waypoints,
             skipped_pads=pat.skipped_points,
             travel_path=travel,
+            home_xy=self.config.start_pose_xy_mm,
         )
         self.canvas.update_pose(self._latest_telemetry, force=True)
         self.operator_panel.update_telemetry(self._latest_telemetry)
 
+    def _sync_live_config_and_pattern(self) -> None:
+        """Read current UI controls directly so Start and Export never use stale config/pattern."""
+        live_cfg = self.tuning_panel.read_config()
+        live_cfg.validate()
+        self.config = live_cfg
+        self.operator_panel.set_default_jog_y(live_cfg.wafer_center_y_mm)
+        self.operator_panel.set_start_pose_mode(live_cfg.start_pose, live_cfg.wafer_center_y_mm)
+        if not self.session.is_streaming:
+            self.session.update_config(self.config)
+        self._refresh_pattern_preview()
+
     def _build_current_program(self):
+        self._sync_live_config_and_pattern()
         if self._current_pattern is None or not self._current_pattern.waypoints:
             raise ValueError("Selected pattern has no reachable pads.")
         ctrl = build_controller(self.config)
-        run_wps = prepend_home(self._current_pattern.waypoints, ctrl.chamber_center_y_mm)
+        run_wps = prepend_home(
+            self._current_pattern.waypoints,
+            ctrl.chamber_center_y_mm,
+            home_xy=self.config.start_pose_xy_mm,
+        )
         program = ctrl.plan_trajectory(
             run_wps,
             demo_mode=(self.config.dwell_mode == "demo"),
@@ -451,7 +498,12 @@ class ProberMainWindow(QMainWindow):
         if path:
             try:
                 build_controller(self.config).export_gcode(program, path)
-                self.console_drawer.append_line(f"[EXPORT] Saved {len(program.lines)} lines to {path}")
+                self.console_drawer.append_line(
+                    f"[EXPORT] Saved {len(program.lines)} lines to {path} "
+                    f"(1/{self.config.microstepping}, {self.config.gear_ratio:g}:1, "
+                    f"F={program.feed_deg_per_min:.1f}, A={self.config.accel_deg_s2:.1f}, "
+                    f"start={self.config.start_pose})"
+                )
             except OSError as exc:
                 QMessageBox.warning(self, "G-Code Export Failed", str(exc))
 
@@ -484,6 +536,7 @@ class ProberMainWindow(QMainWindow):
         self.config = self._presets[name]
         self.tuning_panel.apply_config(self.config)
         self.operator_panel.set_default_jog_y(self.config.wafer_center_y_mm)
+        self.operator_panel.set_start_pose_mode(self.config.start_pose, self.config.wafer_center_y_mm)
         if not self.session.is_streaming:
             self.session.update_config(self.config)
         self._refresh_pattern_preview()

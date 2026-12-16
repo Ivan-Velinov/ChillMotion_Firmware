@@ -113,10 +113,15 @@ ARDUINO_UNO_GRBL_MAX_STEP_HZ: float = 30_000.0
 # =============================================================================
 # 5. GRBL MOTION PROFILE & FEEDRATE SETTINGS
 # =============================================================================
-MAX_JOINT_SPEED_DEG_S: float = 30.0
-MAX_JOINT_ACCEL_DEG_S2: float = 120.0
-FEED_DEG_PER_MIN: float = MAX_JOINT_SPEED_DEG_S * 60.0  # 1800.0 deg/min ($110/$111 & F1800)
+MAX_JOINT_SPEED_DEG_S: float = 5.0
+MAX_JOINT_ACCEL_DEG_S2: float = 10.0
+FEED_DEG_PER_MIN: float = MAX_JOINT_SPEED_DEG_S * 60.0  # 300.0 deg/min ($110/$111 & F300)
 STEP_MM: float = 2.0                                    # Straight-line Cartesian subdivision (mm)
+GRBL_JUNCTION_DEVIATION: float = 0.025                  # $11=0.025: smooth blending across 2 mm segments
+SCURVE_ENABLED: bool = True                             # Raised-cosine soft-start / soft-stop feedrate ramp
+SCURVE_RAMP_DIST_MM: float = 10.0                       # Ramp-in / ramp-out distance per leg (mm)
+SCURVE_MIN_FEED_FRAC: float = 0.25                      # Minimum edge feedrate fraction of cruise speed
+SCURVE_MIN_FEED_DEG_MIN: float = 60.0                   # Absolute minimum edge feedrate (1.0 deg/s)
 
 # =============================================================================
 # 6. Z-PROBE RETRACTION / DEPLOYMENT SAFETY HOOKS (SG90 Servo / Spindle PWM)
@@ -133,6 +138,7 @@ DWELL_OFFICIAL_S: float = 30.0
 DWELL_DEMO_S: float = 2.0
 SETTLE_TIME_S: float = 0.15
 POST_DWELL_HOLD_S: float = 0.50
+STARTUP_ENERGIZE_DWELL_S: float = 2.0  # Pre-start motor energize & stabilization dwell (s)
 
 DWELL_OFFICIAL_MS: int = int(round(DWELL_OFFICIAL_S * 1000))
 DWELL_DEMO_MS: int = int(round(DWELL_DEMO_S * 1000))
@@ -166,10 +172,12 @@ def get_grbl_settings_dict(
     steps_per_deg: float = STEPS_PER_DEG,
     feed_deg_per_min: float = FEED_DEG_PER_MIN,
     accel_deg_s2: float = MAX_JOINT_ACCEL_DEG_S2,
+    junction_deviation: float = GRBL_JUNCTION_DEVIATION,
 ) -> dict[str, float | int]:
     """Return canonical GRBL EEPROM settings dict."""
     return {
         "$1": GRBL_STEP_IDLE_LOCK,
+        "$11": round(junction_deviation, 3),
         "$100": round(steps_per_deg, 3),
         "$101": round(steps_per_deg, 3),
         "$110": round(feed_deg_per_min, 1),
@@ -209,6 +217,7 @@ __all__ = [
     "GAMMA_WARN_MIN_DEG",
     "GEARBOX_EFFICIENCY",
     "GEAR_RATIO",
+    "GRBL_JUNCTION_DEVIATION",
     "GRBL_POST_HOLD_IDLE_MS",
     "GRBL_STEP_IDLE_LOCK",
     "HOME_END_EFFECTOR_IK_XY_MM",
@@ -236,6 +245,10 @@ __all__ = [
     "PROBE_OFFSET_X_MM",
     "PROBE_OFFSET_Y_MM",
     "PROBE_RETRACT_CMD",
+    "SCURVE_ENABLED",
+    "SCURVE_MIN_FEED_DEG_MIN",
+    "SCURVE_MIN_FEED_FRAC",
+    "SCURVE_RAMP_DIST_MM",
     "SETTLE_TIME_MS",
     "SETTLE_TIME_S",
     "SPEC_DWELL_TOLERANCE_MS",
@@ -245,6 +258,7 @@ __all__ = [
     "SPEC_MIN_DRIFT_DISABLED_MM",
     "SPEC_MIN_TORQUE_MARGIN",
     "SPEC_MIN_TRAVEL_SPEED_MM_S",
+    "STARTUP_ENERGIZE_DWELL_S",
     "STEPPER_ENABLE_ACTIVE_LOW",
     "STEPS_PER_DEG",
     "STEPS_PER_REV",

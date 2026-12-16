@@ -107,6 +107,7 @@ class StreamSession:
         self._last_grbl_state: str = "Disconnected"
         self._status_message: str = ""
         self._wco: tuple[float, float] = (0.0, 0.0)
+        self._last_mpos: tuple[float, float] = (0.0, 0.0)
         self._status_seq: int = 0
         self._wait_idle_after_seq: int | None = None
         self._stop_wait_after_seq: int | None = None
@@ -234,7 +235,8 @@ class StreamSession:
                 if int(round(cached)) != int(want):
                     updates.append(GrblGcodeController.format_grbl_setting(key, want))
             else:
-                if not math.isclose(cached, float(want), rel_tol=0.0, abs_tol=1e-2):
+                tol = 1e-3 if key == "$11" else 1e-2
+                if not math.isclose(cached, float(want), rel_tol=0.0, abs_tol=tol):
                     updates.append(GrblGcodeController.format_grbl_setting(key, want))
         return updates
 
@@ -477,7 +479,9 @@ class StreamSession:
                     matches_cache = cached is not None and (
                         (int(round(cached)) == int(round(val_f)))
                         if key == "$1"
-                        else math.isclose(cached, val_f, rel_tol=0.0, abs_tol=1e-2)
+                        else math.isclose(
+                            cached, val_f, rel_tol=0.0, abs_tol=(1e-3 if key == "$11" else 1e-2)
+                        )
                     )
                     if matches_cache:
                         emitted_keys.add(key)
@@ -617,6 +621,68 @@ class StreamSession:
         self._emit_log("[E-STOP] Sent GRBL Soft-Reset (0x18). Fault clear & Set Home (G92) required!")
         self._emit_telemetry()
 
+    def stop_and_release(self) -> None:
+        """Halt motion, clear all queued G-code (0x18), and de-energize stepper coils ($1=25)."""
+        with self._lock:
+            if self._transport is None or not self._transport.is_open:
+                return
+            self._estop_event.clear()
+            self._stop_safely_event.clear()
+            self._paused = False
+            self._streamer = None
+            self._active_program = None
+            self._pad_ranges = []
+            self._active_pad_range_pos = 0
+            self._completed_pads = []
+            self._total_pads = 0
+            self._current_pad_idx = 0
+            self._pending_stream_setting = None
+            self._waiting_pad_idle = False
+            self._waiting_job_idle = False
+            self._wait_idle_after_seq = None
+            self._stop_wait_after_seq = None
+            self._saw_grbl_run_since_pad_cmd = False
+            self._returning_home_on_stop = False
+            self._is_manual_jog = False
+            self._is_homed = False
+            self._requires_rehome = True
+            self._state = MachineState.IDLE
+            if self._sync_awaiting_ok:
+                self._sync_reply_status = "stopped"
+                self._sync_awaiting_ok = False
+                self._sync_reply_event.set()
+            transport = self._transport
+            # 1. Immediate soft-reset to halt motion/dwell and flush GRBL planner & RX buffer
+            transport.write_realtime(b"\x18")
+
+        # 2. Unlock any post-reset alarm, set $1=25 (release holding lock), then soft-reset
+        #    again so GRBL's st_reset()/st_go_idle() de-energizes the stepper ENABLE pin immediately.
+        self._send_sync_command("$X", timeout_s=2.0, allow_fault=True)
+        self._send_sync_command(
+            f"$1={fw_cfg.GRBL_POST_HOLD_IDLE_MS}", timeout_s=2.0, allow_fault=True
+        )
+        with self._lock:
+            if self._transport is not None and self._transport.is_open:
+                self._transport.write_realtime(b"\x18")
+        self._send_sync_command("$X", timeout_s=2.0, allow_fault=True)
+
+        with self._lock:
+            self._state = MachineState.IDLE
+            self._last_grbl_state = "Idle"
+            self._coils_locked = False
+            self._grbl_settings["$1"] = float(fw_cfg.GRBL_POST_HOLD_IDLE_MS)
+            self._is_homed = False
+            self._requires_rehome = True
+            self._status_message = (
+                f"Motors released ($1={fw_cfg.GRBL_POST_HOLD_IDLE_MS}) & G-code cleared — "
+                "Zero Home required."
+            )
+        self._emit_log(
+            f"[STOP] Cleared G-code buffer (0x18) and released stepper coils "
+            f"($1={fw_cfg.GRBL_POST_HOLD_IDLE_MS}). Zero Home required before next move."
+        )
+        self._emit_telemetry()
+
     def stop_safely(self) -> None:
         """Abort remaining pads cleanly, wait for active block/dwell to finish, retract, and return home."""
         with self._lock:
@@ -673,10 +739,11 @@ class StreamSession:
         self._emit_telemetry()
 
     def set_home_g92(self) -> None:
-        """Sync GRBL work coordinates (`G92`) to stacked base-bar home datum and clear re-home guard."""
+        """Sync GRBL work coordinates (`G92`) to the configured start/home pose and clear re-home guard."""
         with self._lock:
             self._require_idle_and_homed(require_home=False)
-            home_x, home_y = fw_cfg.HOME_END_EFFECTOR_IK_XY_MM
+            home_x, home_y = self.config.start_pose_xy_mm
+            start_pose = self.config.start_pose
             ctrl = build_controller(self.config)
             ik_home = solve_ik(
                 home_x,
@@ -688,11 +755,25 @@ class StreamSession:
                 ik_home.theta_l_deg - ctrl.cal.home_offset_l_deg,
                 ik_home.theta_r_deg - ctrl.cal.home_offset_r_deg,
             )
-            cmds = self._compute_mismatched_settings_locked({"$1": fw_cfg.GRBL_STEP_IDLE_LOCK})
-            cmds.append(ctrl.probe_retract_cmd)
-            cmds.append(f"G92 X{gL:.4f} Y{gR:.4f}")
+            need_coil_energize = not self._coils_locked
+            setting_cmds = self._compute_mismatched_settings_locked(
+                {"$1": fw_cfg.GRBL_STEP_IDLE_LOCK}
+            )
+            post_cmds = [ctrl.probe_retract_cmd, f"G92 X{gL:.4f} Y{gR:.4f}"]
 
-        for cmd in cmds:
+        for cmd in setting_cmds:
+            self._send_sync_command(cmd, timeout_s=2.0)
+
+        # In GRBL 1.1, writing $1=255 does not drive the stepper ENABLE pin LOW until
+        # st_reset()/st_go_idle() runs. Soft-resetting while idle (before G92) immediately
+        # energizes both motors standing completely still with zero step pulses.
+        if need_coil_energize:
+            with self._lock:
+                if self._transport is not None and self._transport.is_open:
+                    self._transport.write_realtime(b"\x18")
+            self._send_sync_command("$X", timeout_s=2.0, allow_fault=True)
+
+        for cmd in post_cmds:
             self._send_sync_command(cmd, timeout_s=2.0)
 
         with self._lock:
@@ -701,7 +782,10 @@ class StreamSession:
             self._is_homed = True
             self._requires_rehome = False
             self._status_message = ""
-            self._wco = (0.0, 0.0)
+            # Compute the exact WCO = MPos - WPos that GRBL just established via G92,
+            # so status reports omitting |WCO:... (real GRBL 1.1 with $10=1) stay accurate.
+            self._wco = (self._last_mpos[0] - gL, self._last_mpos[1] - gR)
+            self._last_poll_s = 0.0
             self._x_mm = home_x
             self._y_mm = home_y
             self._theta_l_deg = ik_home.theta_l_deg
@@ -709,8 +793,11 @@ class StreamSession:
             self._elbow_l = ik_home.elbow_l
             self._elbow_r = ik_home.elbow_r
             self._gamma_deg = ik_home.transmission_deg
+        pose_label = (
+            "wafer center" if start_pose == "wafer_center" else "stacked base datum"
+        )
         self._emit_log(
-            f"[HOME] G92 synced to stacked base datum ({gL:.2f}°, {gR:.2f}°) -> "
+            f"[HOME] G92 synced to {pose_label} ({gL:.2f}°, {gR:.2f}°) -> "
             f"({home_x:.2f}, {home_y:.2f}) mm. Remove alignment straightedge/clip before jogging or starting a job."
         )
         self._emit_telemetry()
@@ -857,6 +944,7 @@ class StreamSession:
             home_x, home_y = get_home_anchor(
                 chamber_center_y_mm=ctrl.chamber_center_y_mm,
                 fallback=(self._x_mm, self._y_mm),
+                home_xy=self.config.start_pose_xy_mm,
             )
             lines, _ = ctrl.plan_manual_jog(
                 (self._x_mm, self._y_mm),
@@ -887,6 +975,7 @@ class StreamSession:
     def _apply_status_report_locked(self, status: GrblStatus) -> None:
         self._status_seq += 1
         self._last_grbl_state = status.state
+        self._last_mpos = (status.mpos_x, status.mpos_y)
         self._wco = (status.wco_x, status.wco_y)
 
         if status.state == "Alarm":
@@ -920,6 +1009,10 @@ class StreamSession:
                 cal=cal,
                 chamber_center_y_mm=self.config.chamber_center_y_mm,
             )
+            if fk.probe_tip[1] < 0.0:
+                raise ValueError(
+                    f"Inverted-branch pose below motor baseline (y={fk.probe_tip[1]:.2f} mm)"
+                )
             self._theta_l_deg = tL
             self._theta_r_deg = tR
             self._x_mm, self._y_mm = fk.probe_tip

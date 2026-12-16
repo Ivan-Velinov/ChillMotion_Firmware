@@ -83,6 +83,7 @@ class WaferCanvas(FigureCanvasQTAgg):
         planned_pads: Sequence[tuple[float, float]],
         skipped_pads: Sequence[tuple[float, float]] = (),
         travel_path: Sequence[tuple[float, float]] = (),
+        home_xy: tuple[float, float] | None = None,
     ) -> None:
         """Rebuild the static chamber/wafer backdrop and reset reusable dynamic artists."""
         self.ax.clear()
@@ -256,7 +257,7 @@ class WaferCanvas(FigureCanvasQTAgg):
                 label="Skipped",
             )
 
-        hx, hy = cfg.HOME_END_EFFECTOR_IK_XY_MM
+        hx, hy = cfg.HOME_END_EFFECTOR_IK_XY_MM if home_xy is None else home_xy
         self.ax.scatter([hx], [hy], s=105, marker="*", color="#c084fc", zorder=6, label="Home")
 
         # Dynamic 5-bar linkage arms, elbows, and probe marker

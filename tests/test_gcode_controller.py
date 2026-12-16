@@ -79,6 +79,21 @@ class TestGcodeControllerExplicitFlags(unittest.TestCase):
         self.assertTrue(streamer.is_done)
         self.assertEqual(streamer.sent_count, len(streamer.commands))
 
+    def test_scurve_feedrate_ramp_on_and_off(self) -> None:
+        ctrl_on = GrblGcodeController(scurve_ramp=True, feed_deg_per_min=300.0)
+        lines_on, _ = ctrl_on.plan_manual_jog((0.0, cfg.WAFER_CENTER_Y_MM), (60.0, cfg.WAFER_CENTER_Y_MM))
+        feeds_on = [float(line.split("F")[1]) for line in lines_on if line.startswith("G1 ")]
+        self.assertGreater(len(feeds_on), 10)
+        # Soft-start and soft-stop strictly slower than cruise, symmetric, cruise hits F300.0
+        self.assertLess(feeds_on[0], 150.0)
+        self.assertAlmostEqual(feeds_on[len(feeds_on) // 2], 300.0, places=1)
+        self.assertAlmostEqual(feeds_on[0], feeds_on[-1], places=1)
+
+        ctrl_off = GrblGcodeController(scurve_ramp=False, feed_deg_per_min=300.0)
+        lines_off, _ = ctrl_off.plan_manual_jog((0.0, cfg.WAFER_CENTER_Y_MM), (60.0, cfg.WAFER_CENTER_Y_MM))
+        feeds_off = [float(line.split("F")[1]) for line in lines_off if line.startswith("G1 ")]
+        self.assertTrue(all(abs(f - 300.0) < 1e-3 for f in feeds_off))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

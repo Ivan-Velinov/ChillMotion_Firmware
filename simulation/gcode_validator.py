@@ -213,6 +213,8 @@ def audit_gcode_program(
             in_move_block = False
             if current_lock_val != 255.0:
                 locked_ok = False
+            if first_g1_idx >= 0 and idx < first_g1_idx:
+                continue  # Pre-start motor energize & stabilization dwell
             current_seq.append(("G4", float(m_g4.group(1))))
             continue
 
@@ -262,8 +264,13 @@ def audit_gcode_program(
         )
 
     # 4. Verify every G1 coordinate via simulation FK & quantization
+    #    With S-curve ramping enabled, segment feedrates smoothly ramp within [f_min, exp_g1_feed].
+    min_allowed_feed = min(
+        exp_g1_feed,
+        max(cfg.SCURVE_MIN_FEED_DEG_MIN, cfg.SCURVE_MIN_FEED_FRAC * exp_g1_feed),
+    )
     feed_ok = len(g1_points) > 0 and all(
-        math.isclose(f, exp_g1_feed, rel_tol=1e-6, abs_tol=1e-3) for _, _, f in g1_points
+        (min_allowed_feed - 0.15) <= f <= (exp_g1_feed + 0.15) for _, _, f in g1_points
     )
 
     max_fk_err = 0.0

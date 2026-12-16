@@ -85,6 +85,9 @@ class GrblGcodeController:
         dwell_s_override: float | None = None,
         chamber_center_y_mm: float | None = None,
         speed_scale: float = 1.0,
+        startup_energize_s: float = cfg.STARTUP_ENERGIZE_DWELL_S,
+        scurve_ramp: bool = cfg.SCURVE_ENABLED,
+        scurve_ramp_dist_mm: float = cfg.SCURVE_RAMP_DIST_MM,
     ) -> None:
         if feed_deg_per_min <= 0.0:
             raise ValueError("feed_deg_per_min must be > 0.")
@@ -98,8 +101,8 @@ class GrblGcodeController:
             raise ValueError("speed_scale must be between 0.25 and 1.0.")
         if dwell_s_override is not None and dwell_s_override <= 0.0:
             raise ValueError("dwell_s_override must be > 0.")
-        if settle_time_s < 0.0 or post_dwell_hold_s < 0.0:
-            raise ValueError("settle_time_s and post_dwell_hold_s must be >= 0.")
+        if settle_time_s < 0.0 or post_dwell_hold_s < 0.0 or startup_energize_s < 0.0:
+            raise ValueError("settle_time_s, post_dwell_hold_s, and startup_energize_s must be >= 0.")
 
         self.cal = cal
         self.demo_mode = demo_mode
@@ -122,6 +125,9 @@ class GrblGcodeController:
             else float(chamber_center_y_mm)
         )
         self.speed_scale = float(speed_scale)
+        self.startup_energize_s = float(startup_energize_s)
+        self.scurve_ramp = bool(scurve_ramp)
+        self.scurve_ramp_dist_mm = max(0.0, float(scurve_ramp_dist_mm))
         self._probe_deployed: bool = False
 
     @property
@@ -195,12 +201,32 @@ class GrblGcodeController:
             accel_deg_s2=self.max_joint_accel_deg_s2,
         )
 
+    def _segment_feed_deg_per_min(self, seg_idx: int, n_steps: int, leg_dist_mm: float) -> float:
+        """Compute raised-cosine S-curve feedrate for segment ``seg_idx`` (1-based) of a leg."""
+        f_cruise = self.effective_feed_deg_per_min
+        if not self.scurve_ramp or n_steps <= 1 or leg_dist_mm <= 1e-6 or self.scurve_ramp_dist_mm <= 0.0:
+            return f_cruise
+
+        ramp_mm = min(self.scurve_ramp_dist_mm, 0.5 * leg_dist_mm)
+        if ramp_mm <= 1e-6:
+            return f_cruise
+
+        s_mid = (seg_idx - 0.5) * (leg_dist_mm / n_steps)
+        d_edge = min(s_mid, leg_dist_mm - s_mid)
+        if d_edge >= ramp_mm:
+            return f_cruise
+
+        u = max(0.0, min(1.0, d_edge / ramp_mm))
+        ease = 0.5 * (1.0 - math.cos(math.pi * u))
+        f_min = min(f_cruise, max(cfg.SCURVE_MIN_FEED_DEG_MIN, cfg.SCURVE_MIN_FEED_FRAC * f_cruise))
+        return f_min + (f_cruise - f_min) * ease
+
     @staticmethod
     def format_grbl_setting(key: str, val: float | int) -> str:
         """Format a single GRBL ``$k=v`` setting line with canonical precision."""
         if isinstance(val, int):
             return f"{key}={val}"
-        if key in ("$100", "$101"):
+        if key in ("$11", "$100", "$101"):
             return f"{key}={val:.3f}"
         return f"{key}={val:.1f}"
 
@@ -253,6 +279,10 @@ class GrblGcodeController:
             ]
         )
         self.emit_probe_retract(lines)
+        if self.startup_energize_s > 0.0:
+            lines.append(
+                f"G4 P{self.startup_energize_s:.2f} ; Pre-start motor energize & stabilization dwell"
+            )
         lines.append("")
         return lines
 
@@ -302,7 +332,8 @@ class GrblGcodeController:
             tR = unwrap_deg(prev_tR, last_ik.theta_r_deg)
             prev_tL, prev_tR = tL, tR
             gL, gR = angle_to_grbl_deg(tL, tR, self.cal)
-            self.emit_g1_move(lines, gL, gR)
+            seg_feed = self._segment_feed_deg_per_min(k, n_steps, dist)
+            self.emit_g1_move(lines, gL, gR, feed_deg_per_min=seg_feed)
         return lines, last_ik
 
     def plan_trajectory(
@@ -452,7 +483,8 @@ class GrblGcodeController:
                 max_gamma = max(max_gamma, ik.transmission_deg)
 
                 gL, gR = angle_to_grbl_deg(tL, tR, self.cal)
-                self.emit_g1_move(lines, gL, gR)
+                seg_feed = self._segment_feed_deg_per_min(k, n_steps, dist)
+                self.emit_g1_move(lines, gL, gR, feed_deg_per_min=seg_feed)
                 cmd_count += 1
                 frames.append(
                     TrajectoryFrame(

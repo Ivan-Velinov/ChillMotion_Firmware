@@ -275,7 +275,7 @@ class TestDryRunStreamingAndSafety(unittest.TestCase):
             session.set_home_g92()
             session.start_program(prog, total_pads=2)
             self.assertTrue(
-                _wait_until(lambda: session.snapshot().state == MachineState.PROBING, timeout_s=5.0)
+                _wait_until(lambda: session.snapshot().state == MachineState.PROBING, timeout_s=8.0)
             )
             session.stop_safely()
             snap = session.snapshot()
@@ -443,7 +443,7 @@ class TestDryRunStreamingAndSafety(unittest.TestCase):
 
             # Wait until probe dwell starts (G4 P30.00 is running in MockGrblTransport)
             self.assertTrue(
-                _wait_until(lambda: session.snapshot().state == MachineState.PROBING, timeout_s=5.0)
+                _wait_until(lambda: session.snapshot().state == MachineState.PROBING, timeout_s=8.0)
             )
 
             t0 = time.monotonic()
@@ -499,6 +499,148 @@ class TestDryRunStreamingAndSafety(unittest.TestCase):
             self.assertFalse(session.snapshot().probe_deployed)
         finally:
             session.disconnect()
+
+    def test_stop_and_release_clears_gcode_and_deenergizes_coils(self) -> None:
+        transport = MockGrblTransport(time_scale=1.0)
+        cfg_official = ProberConfig(dwell_mode="official", settle_time_s=0.05, post_dwell_hold_s=0.05)
+        session = StreamSession(config=cfg_official)
+        session.connect(transport)
+        try:
+            session.set_home_g92()
+            self.assertTrue(session.snapshot().coils_locked)
+            pat = generate_pattern(PatternType.FIVE_POINT_CAL.value)
+            wps = prepend_home(pat.waypoints, cfg_official.chamber_center_y_mm)
+            prog = build_controller(cfg_official).plan_trajectory(wps, demo_mode=False, return_to_home=True)
+            session.start_program(prog, total_pads=len(pat.waypoints))
+            self.assertTrue(
+                _wait_until(
+                    lambda: session.snapshot().state in (MachineState.MOVING, MachineState.PROBING),
+                    timeout_s=3.0,
+                )
+            )
+
+            session.stop_and_release()
+            snap = session.snapshot()
+            internal = transport.snapshot_internal()
+            self.assertEqual(snap.state, MachineState.IDLE)
+            self.assertFalse(snap.coils_locked)
+            self.assertFalse(snap.is_homed)
+            self.assertTrue(snap.requires_rehome)
+            self.assertEqual(internal["planner_depth"], 0)
+            self.assertFalse(internal["coils_locked"])
+            self.assertIn(b"\x18", internal["tx_realtime"])
+            self.assertIn(f"$1={fw_cfg.GRBL_POST_HOLD_IDLE_MS}", internal["tx_lines"])
+
+            # Next Zero Home re-enables holding torque ($1=255)
+            session.set_home_g92()
+            self.assertTrue(session.snapshot().coils_locked)
+            self.assertTrue(transport.snapshot_internal()["coils_locked"])
+        finally:
+            session.disconnect()
+
+    def test_wafer_center_start_pose_homes_and_returns_to_center(self) -> None:
+        transport = MockGrblTransport(time_scale=40.0)
+        cfg_wc = ProberConfig(
+            start_pose="wafer_center",
+            dwell_mode="custom",
+            custom_dwell_s=0.2,
+            settle_time_s=0.05,
+            post_dwell_hold_s=0.05,
+        )
+        session = StreamSession(config=cfg_wc)
+        session.connect(transport)
+        try:
+            session.set_home_g92()
+            snap = session.snapshot()
+            self.assertAlmostEqual(snap.x_mm, 0.0, places=2)
+            self.assertAlmostEqual(snap.y_mm, cfg_wc.wafer_center_y_mm, places=2)
+            # IK angles at wafer center (0, 204.3) are ~13.79 deg / ~166.21 deg
+            self.assertAlmostEqual(snap.theta_l_deg, 13.7899, places=2)
+            self.assertAlmostEqual(snap.theta_r_deg, 166.2101, places=2)
+
+            wps = prepend_home(
+                [(100.0, cfg_wc.wafer_center_y_mm)],
+                cfg_wc.chamber_center_y_mm,
+                home_xy=cfg_wc.start_pose_xy_mm,
+            )
+            prog = build_controller(cfg_wc).plan_trajectory(wps, demo_mode=False, return_to_home=True)
+            session.start_program(prog, total_pads=1)
+            self.assertTrue(_wait_until(lambda: session.snapshot().state == MachineState.IDLE, timeout_s=5.0))
+            end_snap = session.snapshot()
+            self.assertAlmostEqual(end_snap.x_mm, 0.0, places=1)
+            self.assertAlmostEqual(end_snap.y_mm, cfg_wc.wafer_center_y_mm, places=1)
+        finally:
+            session.disconnect()
+
+    def test_real_grbl_mpos_zero_without_wco_keeps_valid_arm_pose(self) -> None:
+        # Simulate real Arduino Uno GRBL 1.1 ($10=1) booting at MPos=(0,0) and sending
+        # status reports without |WCO:... immediately after Zero Home (G92).
+        transport = MockGrblTransport(time_scale=10.0)
+        session = StreamSession(config=ProberConfig(start_pose="base_bar"))
+        session.connect(transport)
+        try:
+            # Force mock MPos to (0, 0) like a freshly booted real Arduino Uno
+            with transport._lock:
+                transport._mpos_x = 0.0
+                transport._mpos_y = 0.0
+            st_boot, _ = parse_grbl_status("<Idle|MPos:0.000,0.000,0.000|FS:0,0>", (0.0, 0.0))
+            assert st_boot is not None
+            with session._lock:
+                session._apply_status_report_locked(st_boot)
+
+            session.set_home_g92()
+
+            # Now feed a status packet WITHOUT |WCO:... (just MPos:0,0)
+            with session._lock:
+                wco_cached = session._wco
+            st_no_wco, _ = parse_grbl_status("<Idle|MPos:0.000,0.000,0.000|FS:0,0>", wco_cached)
+            assert st_no_wco is not None
+            with session._lock:
+                session._apply_status_report_locked(st_no_wco)
+
+            snap = session.snapshot()
+            self.assertAlmostEqual(snap.theta_l_deg, 0.0, places=2)
+            self.assertAlmostEqual(snap.theta_r_deg, 180.0, places=2)
+            self.assertGreater(snap.y_mm, 100.0)
+            self.assertAlmostEqual(snap.y_mm, fw_cfg.HOME_END_EFFECTOR_Y_MM, places=1)
+        finally:
+            session.disconnect()
+
+    def test_pyserial_transport_reassembles_fragmented_ok_and_status_lines(self) -> None:
+        from gui.transport.serial_transport import PySerialGrblTransport
+
+        class _ChunkedFakeSerial:
+            def __init__(self, chunks: list[bytes]) -> None:
+                self._chunks = list(chunks)
+                self.is_open = True
+                self.timeout = 0.02
+
+            @property
+            def in_waiting(self) -> int:
+                return len(self._chunks[0]) if self._chunks else 0
+
+            def read(self, n: int = 1) -> bytes:
+                if not self._chunks:
+                    return b""
+                head = self._chunks.pop(0)
+                if len(head) <= n:
+                    return head
+                self._chunks.insert(0, head[n:])
+                return head[:n]
+
+        t = PySerialGrblTransport(port="/dev/null")
+        t._ser = _ChunkedFakeSerial(
+            [
+                b"o",
+                b"k\r\n<Idle|MPos:29.250,",
+                b"-41.624,0.000|FS:0,0>\r\n$131",
+                b"=200.000\r\n",
+            ]
+        )
+        self.assertEqual(t.read_line(timeout_s=0.05), "ok")
+        self.assertEqual(t.read_line(timeout_s=0.05), "<Idle|MPos:29.250,-41.624,0.000|FS:0,0>")
+        self.assertEqual(t.read_line(timeout_s=0.05), "$131=200.000")
+        self.assertIsNone(t.read_line(timeout_s=0.01))
 
 
 class TestOffscreenQtWindow(unittest.TestCase):

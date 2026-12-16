@@ -1,7 +1,7 @@
 {
   "Bench 1:1 Direct Drive (Demo)": {
-    "max_speed_deg_min": 1800.0,
-    "accel_deg_s2": 120.0,
+    "max_speed_deg_min": 300.0,
+    "accel_deg_s2": 10.0,
     "speed_scale_pct": 100,
     "step_mm": 2.0,
     "dwell_mode": "demo",
@@ -16,8 +16,8 @@
     "release_at_end": false
   },
   "Fixed -10 mm + 4:1 Gear (Official)": {
-    "max_speed_deg_min": 1800.0,
-    "accel_deg_s2": 120.0,
+    "max_speed_deg_min": 300.0,
+    "accel_deg_s2": 10.0,
     "speed_scale_pct": 100,
     "step_mm": 2.0,
     "dwell_mode": "official",
@@ -32,8 +32,8 @@
     "release_at_end": false
   },
   "Movable-Chamber Optimum + 4:1 Gear": {
-    "max_speed_deg_min": 1800.0,
-    "accel_deg_s2": 120.0,
+    "max_speed_deg_min": 300.0,
+    "accel_deg_s2": 10.0,
     "speed_scale_pct": 100,
     "step_mm": 2.0,
     "dwell_mode": "official",
@@ -48,8 +48,8 @@
     "release_at_end": false
   },
   "Baseline CAD + 6:1 Gear (Official)": {
-    "max_speed_deg_min": 1800.0,
-    "accel_deg_s2": 120.0,
+    "max_speed_deg_min": 300.0,
+    "accel_deg_s2": 10.0,
     "speed_scale_pct": 100,
     "step_mm": 2.0,
     "dwell_mode": "official",
