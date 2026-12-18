@@ -398,7 +398,7 @@ class OperatorPanel(QWidget):
 
         self._is_paused = st == MachineState.PAUSED
         can_pause = st in (MachineState.MOVING, MachineState.SETTLING, MachineState.PROBING)
-        self.pause_resume_btn.setEnabled(can_pause or self._is_paused)
+        self.pause_resume_btn.setEnabled(snap.is_homed and (can_pause or self._is_paused))
         self.pause_resume_btn.setText("Resume" if self._is_paused else "Pause")
         self.pause_resume_btn.setToolTip(
             "Resume probing cycle (GRBL cycle start '~')."
@@ -407,7 +407,7 @@ class OperatorPanel(QWidget):
         )
         repolish(self.pause_resume_btn, "primaryBtn" if self._is_paused else "")
 
-        self.stop_safely_btn.setEnabled(streaming and st != MachineState.STOPPING)
+        self.stop_safely_btn.setEnabled(snap.is_homed and streaming and st != MachineState.STOPPING)
         self.stop_release_btn.setEnabled(connected)
 
         # 3. Progress readout

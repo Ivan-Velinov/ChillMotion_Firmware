@@ -68,6 +68,13 @@ class TestGcodeControllerExplicitFlags(unittest.TestCase):
         with self.assertRaises(ProbeSafetyError):
             ctrl.emit_g1_move(buf, 0.0, 180.0)
 
+    def test_motor_jog_rejects_unreachable_linkage_and_excessive_step(self) -> None:
+        ctrl = GrblGcodeController()
+        with self.assertRaisesRegex(ValueError, "Disconnected elbows"):
+            ctrl.plan_motor_jog((180.0, 0.0), "left", 1.0)
+        with self.assertRaisesRegex(ValueError, "at most"):
+            ctrl.plan_motor_jog((0.0, 180.0), "right", 6.0)
+
     def test_nonblocking_streamer_dry_run(self) -> None:
         ctrl = GrblGcodeController(demo_mode=True)
         prog = ctrl.plan_trajectory(build_default_waypoints()[:3], return_to_home=True)

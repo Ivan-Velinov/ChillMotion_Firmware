@@ -19,7 +19,7 @@ from chillmotion.gcode import (
 from chillmotion.kinematics import grbl_deg_to_angle, solve_fk, solve_ik
 from chillmotion.patterns import get_home_anchor
 from chillmotion.presets import ProberConfig, build_controller
-from gui.transport.serial_transport import GrblStatus, GrblTransport, parse_grbl_status
+from gui.transport.serial_transport import GrblStatus, GrblTransport, MockGrblTransport, parse_grbl_status
 
 _RE_SETTING_LINE = re.compile(r"^(\$\d+)=([+-]?\d+(?:\.\d+)?)$")
 _RE_G92_CMD = re.compile(r"^G92\s+X([+-]?\d+(?:\.\d+)?)\s+Y([+-]?\d+(?:\.\d+)?)$", re.IGNORECASE)
@@ -107,6 +107,7 @@ class StreamSession:
         self._last_grbl_state: str = "Disconnected"
         self._status_message: str = ""
         self._wco: tuple[float, float] = (0.0, 0.0)
+        self._simulated_wco: tuple[float, float] = (0.0, 0.0)
         self._last_mpos: tuple[float, float] = (0.0, 0.0)
         self._status_seq: int = 0
         self._wait_idle_after_seq: int | None = None
@@ -311,6 +312,8 @@ class StreamSession:
 
         with self._lock:
             self._transport = transport
+            cal = fw_cfg.Calibration()
+            self._simulated_wco = (cal.home_offset_l_deg, cal.home_offset_r_deg)
             self._stop_thread.clear()
             self._estop_event.clear()
             self._stop_safely_event.clear()
@@ -433,7 +436,7 @@ class StreamSession:
             )
         if require_home and not self._is_homed:
             raise RuntimeError(
-                "Machine is unhomed: click 'Set Home (G92)' before starting or jogging."
+                "Machine is unhomed: use Zero Home before starting or jogging the probe in XY."
             )
 
     def start_program(
@@ -574,6 +577,9 @@ class StreamSession:
                 raise RuntimeError("Not connected to GRBL.")
             if self._state not in (MachineState.MOVING, MachineState.SETTLING, MachineState.PROBING):
                 return
+            # GRBL would cancel an incremental $J move on feed hold.
+            if not self._is_homed:
+                return
             self._paused = True
             self._transport.write_realtime(b"!")
             self._state = MachineState.PAUSED
@@ -675,11 +681,11 @@ class StreamSession:
             self._requires_rehome = True
             self._status_message = (
                 f"Motors released ($1={fw_cfg.GRBL_POST_HOLD_IDLE_MS}) & G-code cleared — "
-                "Zero Home required."
+                "Zero Home required for probe XY moves."
             )
         self._emit_log(
             f"[STOP] Cleared G-code buffer (0x18) and released stepper coils "
-            f"($1={fw_cfg.GRBL_POST_HOLD_IDLE_MS}). Zero Home required before next move."
+            f"($1={fw_cfg.GRBL_POST_HOLD_IDLE_MS}). Zero Home required for probe XY moves."
         )
         self._emit_telemetry()
 
@@ -688,7 +694,7 @@ class StreamSession:
         with self._lock:
             if self._transport is None or not self._transport.is_open:
                 return
-            if self._state == MachineState.STOPPING:
+            if self._state == MachineState.STOPPING or not self._is_homed:
                 return
             was_in_dwell = (
                 self._state in (MachineState.PROBING, MachineState.SETTLING)
@@ -785,6 +791,8 @@ class StreamSession:
             # Compute the exact WCO = MPos - WPos that GRBL just established via G92,
             # so status reports omitting |WCO:... (real GRBL 1.1 with $10=1) stay accurate.
             self._wco = (self._last_mpos[0] - gL, self._last_mpos[1] - gR)
+            if isinstance(self._transport, MockGrblTransport):
+                self._simulated_wco = self._wco
             self._last_poll_s = 0.0
             self._x_mm = home_x
             self._y_mm = home_y
@@ -823,46 +831,71 @@ class StreamSession:
             self._coils_locked = True
         self._emit_telemetry()
 
-    def manual_jog_xy(self, target_x_mm: float, target_y_mm: float) -> None:
-        """Sync mismatched GRBL settings, retract probe unconditionally, then stream G1 jog."""
+    def manual_jog_xy(
+        self, target_x_mm: float, target_y_mm: float, *, relative: bool = False
+    ) -> None:
+        """Retract and stream a Cartesian move, optionally relative to the latest probe pose."""
         with self._lock:
             self._require_idle_and_homed(require_home=True)
+            target_x_mm, target_y_mm = float(target_x_mm), float(target_y_mm)
+            if relative:
+                target_x_mm += self._x_mm
+                target_y_mm += self._y_mm
             ctrl = build_controller(self.config)
             lines, _ = ctrl.plan_manual_jog(
                 (self._x_mm, self._y_mm),
-                (float(target_x_mm), float(target_y_mm)),
+                (target_x_mm, target_y_mm),
                 probe_currently_deployed=self._probe_deployed,
                 prev_angles_deg=(self._theta_l_deg, self._theta_r_deg),
             )
-            cleaned = [raw.split(";", 1)[0].strip() for raw in lines if raw.split(";", 1)[0].strip()]
-            # Sync only mismatched $1/$100/$101/$110/$111/$120/$121 before moving
-            setting_updates = self._compute_mismatched_settings_locked(ctrl.get_grbl_settings())
-            final_cmds = setting_updates + cleaned
-
-            self._estop_event.clear()
-            self._stop_safely_event.clear()
-            self._paused = False
-            self._is_manual_jog = True
-            self._returning_home_on_stop = False
-            self._status_message = ""
-            self._active_program = None
-            self._pad_ranges = []
-            self._active_pad_range_pos = 0
-            self._waiting_pad_idle = False
-            self._waiting_job_idle = False
-            self._wait_idle_after_seq = None
-            self._stop_wait_after_seq = None
-            self._saw_grbl_run_since_pad_cmd = False
-            self._job_start_s = time.monotonic()
-            self._estimated_total_s = 0.0
-            self._streamer = GrblNonBlockingStreamer(
-                commands=final_cmds,
-                send_fn=self._on_streamer_send,
-                auto_ack=False,
-            )
-            self._state = MachineState.MOVING
+            self._start_manual_move_locked(ctrl, lines)
         self._emit_log(f"[JOG] Moving safely to ({target_x_mm:.2f}, {target_y_mm:.2f}) mm...")
         self._emit_telemetry()
+
+    def manual_rotate_motor(self, motor: str, delta_deg: float) -> None:
+        """Rotate one motor by a small signed joint angle from its current pose."""
+        with self._lock:
+            self._require_idle_and_homed(require_home=False)
+            if self._last_grbl_state != "Idle" or self._sync_awaiting_ok:
+                raise RuntimeError("Wait for GRBL to be idle before jogging a motor.")
+            ctrl = build_controller(self.config)
+            if self._is_homed and not self._requires_rehome:
+                angles = (self._theta_l_deg, self._theta_r_deg)
+                lines = ctrl.plan_motor_jog(angles, motor, delta_deg)
+            else:
+                lines = ctrl.plan_unhomed_motor_jog(motor, delta_deg)
+            self._start_manual_move_locked(ctrl, lines)
+        self._emit_log(f"[JOG] Rotating {motor} motor {delta_deg:+.2f}°.")
+        self._emit_telemetry()
+
+    def _start_manual_move_locked(self, ctrl: GrblGcodeController, lines: Sequence[str]) -> None:
+        cleaned = [raw.split(";", 1)[0].strip() for raw in lines if raw.split(";", 1)[0].strip()]
+        # Sync only mismatched $1/$100/$101/$110/$111/$120/$121 before moving
+        setting_updates = self._compute_mismatched_settings_locked(ctrl.get_grbl_settings())
+        final_cmds = setting_updates + cleaned
+
+        self._estop_event.clear()
+        self._stop_safely_event.clear()
+        self._paused = False
+        self._is_manual_jog = True
+        self._returning_home_on_stop = False
+        self._status_message = ""
+        self._active_program = None
+        self._pad_ranges = []
+        self._active_pad_range_pos = 0
+        self._waiting_pad_idle = False
+        self._waiting_job_idle = False
+        self._wait_idle_after_seq = None
+        self._stop_wait_after_seq = None
+        self._saw_grbl_run_since_pad_cmd = False
+        self._job_start_s = time.monotonic()
+        self._estimated_total_s = 0.0
+        self._streamer = GrblNonBlockingStreamer(
+            commands=final_cmds,
+            send_fn=self._on_streamer_send,
+            auto_ack=False,
+        )
+        self._state = MachineState.MOVING
 
     def send_raw_command(self, cmd: str) -> None:
         """Send a raw G-code/GRBL command from the console (strictly locked during streaming)."""
@@ -995,14 +1028,22 @@ class StreamSession:
         elif status.state == "Hold" and self.is_streaming and self._state != MachineState.STOPPING:
             self._state = MachineState.PAUSED
 
-        # Only project live GRBL WPos through FK after G92 homing is established
-        # (prevents displaying a flipped upside-down arm at raw MPos:0,0 on fresh boot).
-        if not self._is_homed:
+        simulated = isinstance(self._transport, MockGrblTransport)
+        if not self._is_homed and not simulated:
             return
+
+        wx, wy = status.wpos_x, status.wpos_y
+        if simulated:
+            if self._is_homed:
+                self._simulated_wco = self._wco
+            else:
+                # The mock starts at the CAD datum. Preserve its alignment if GRBL clears G92.
+                wx = status.mpos_x - self._simulated_wco[0]
+                wy = status.mpos_y - self._simulated_wco[1]
 
         try:
             cal = fw_cfg.Calibration()
-            tL, tR = grbl_deg_to_angle(status.wpos_x, status.wpos_y, cal=cal)
+            tL, tR = grbl_deg_to_angle(wx, wy, cal=cal)
             fk = solve_fk(
                 tL,
                 tR,
@@ -1024,7 +1065,7 @@ class StreamSession:
             if now_s - self._last_fk_warn_s >= 5.0:
                 self._last_fk_warn_s = now_s
                 self._emit_log(
-                    f"[WARN] Ignored out-of-domain GRBL WPos ({status.wpos_x:.2f}, {status.wpos_y:.2f}): {exc}"
+                    f"[WARN] Ignored out-of-domain GRBL joint coordinates ({wx:.2f}, {wy:.2f}): {exc}"
                 )
 
     def _handle_transport_loss(self, reason: str) -> None:
