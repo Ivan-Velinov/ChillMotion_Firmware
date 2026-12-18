@@ -56,7 +56,7 @@ class TelemetryStrip(QWidget):
             "font-weight: 700; border: none; background: transparent;"
         )
 
-    def update_telemetry(self, snap: TelemetrySnapshot) -> None:
+    def update_telemetry(self, snap: TelemetrySnapshot, *, simulated: bool = False) -> None:
         st = snap.state
         connected = st not in (MachineState.DISCONNECTED, MachineState.CONNECTING)
 
@@ -78,15 +78,11 @@ class TelemetryStrip(QWidget):
         if not snap.is_homed:
             self.xy_lbl.setText("Unhomed")
             self._set_val_style(self.xy_lbl, COLORS["warn_text"])
-            self.angles_lbl.setText("—")
-            self._set_val_style(self.angles_lbl, COLORS["text_muted"])
             self.gamma_lbl.setText("—")
             self._set_val_style(self.gamma_lbl, COLORS["text_muted"])
         else:
             self.xy_lbl.setText(f"{snap.x_mm:6.2f}, {snap.y_mm:6.2f} mm")
             self._set_val_style(self.xy_lbl, COLORS["text_primary"])
-            self.angles_lbl.setText(f"{snap.theta_l_deg:6.2f}° / {snap.theta_r_deg:6.2f}°")
-            self._set_val_style(self.angles_lbl, COLORS["text_primary"])
             g_col = (
                 COLORS["success_text"]
                 if snap.gamma_deg >= 30.0
@@ -94,6 +90,13 @@ class TelemetryStrip(QWidget):
             )
             self.gamma_lbl.setText(f"{snap.gamma_deg:5.1f}°")
             self._set_val_style(self.gamma_lbl, g_col)
+
+        if snap.is_homed or simulated:
+            self.angles_lbl.setText(f"{snap.theta_l_deg:.2f}° / {snap.theta_r_deg:.2f}°")
+            self._set_val_style(self.angles_lbl, COLORS["text_primary"])
+        else:
+            self.angles_lbl.setText("—")
+            self._set_val_style(self.angles_lbl, COLORS["text_muted"])
 
         home_str = "Re-Home Req" if snap.requires_rehome else ("Homed" if snap.is_homed else "Unhomed")
         coil_str = "Coils Locked" if snap.coils_locked else "Coils Released"

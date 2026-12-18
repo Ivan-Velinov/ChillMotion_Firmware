@@ -820,5 +820,163 @@ class TestOffscreenQtWindow(unittest.TestCase):
             win.close()
 
 
+
+    def test_jog_and_macros_in_dry_run(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+        from gui.main_window import ProberMainWindow
+        from gui.theme import apply_app_theme
+
+        app = QApplication.instance() or QApplication([])
+        apply_app_theme(app)
+        win = ProberMainWindow()
+        panel = win.jog_panel
+        cartesian_buttons = (
+            panel.x_minus_btn, panel.x_plus_btn, panel.y_minus_btn, panel.y_plus_btn,
+        )
+        motor_moves = (
+            (panel.left_ccw_btn, "X-Left", 1.5, 0.0),
+            (panel.left_cw_btn, "X-Right", -1.5, 0.0),
+            (panel.right_ccw_btn, "Y-Left", 0.0, 1.5),
+            (panel.right_cw_btn, "Y-Right", 0.0, -1.5),
+        )
+        motion_buttons = (*cartesian_buttons, *(button for button, *_ in motor_moves))
+
+        def finish_move():
+            self.assertTrue(_wait_until(lambda: win.session.snapshot().state == MachineState.IDLE))
+            app.processEvents()
+            return win.session.snapshot()
+
+        try:
+            win.resize(1366, 768)
+            win.left_tabs.setCurrentWidget(win.jog_scroll)
+            win.show()
+            app.processEvents()
+            viewport = win.jog_scroll.viewport().size()
+            self.assertLessEqual(panel.sizeHint().width(), viewport.width())
+            self.assertLessEqual(panel.sizeHint().height(), viewport.height())
+            self.assertTrue(win.top_bar.is_dry_run)
+            self.assertFalse(panel.read_settings_btn.isEnabled())
+            self.assertFalse(panel.wafer_center_btn.isEnabled())
+            self.assertTrue(all(not button.isEnabled() for button in motion_buttons))
+
+            win.top_bar.fast_fwd_chk.setChecked(True)
+            win.connect_or_disconnect()
+            app.processEvents()
+            transport = win.mock_transport
+            self.assertIsInstance(transport, MockGrblTransport)
+            self.assertEqual(win.telemetry_strip.xy_lbl.text(), "Unhomed")
+            self.assertTrue(panel.read_settings_btn.isEnabled())
+            self.assertTrue(all(not button.isEnabled() for button in cartesian_buttons))
+            self.assertFalse(panel.wafer_center_btn.isEnabled())
+            panel.motor_step_spin.setValue(1.5)
+            for button, label, dx, dy in motor_moves:
+                self.assertEqual(button.text(), label)
+                self.assertTrue(button.isEnabled())
+                before = transport.snapshot_internal()
+                before_pose = win.session.snapshot()
+                button.click()
+                app.processEvents()
+                self.assertTrue(all(not control.isEnabled() for control in motion_buttons))
+                self.assertFalse(win.operator_panel.stop_safely_btn.isEnabled())
+                self.assertFalse(win.operator_panel.pause_resume_btn.isEnabled())
+                win.session.stop_safely()
+                self.assertEqual(win.session.snapshot().state, MachineState.MOVING)
+                pose = finish_move()
+                self.assertFalse(pose.is_homed)
+                after = transport.snapshot_internal()
+                self.assertAlmostEqual(after["mpos"][0] - before["mpos"][0], dx)
+                self.assertAlmostEqual(after["mpos"][1] - before["mpos"][1], dy)
+                self.assertAlmostEqual(pose.theta_l_deg, after["mpos"][0], places=2)
+                self.assertAlmostEqual(pose.theta_r_deg, after["mpos"][1], places=2)
+                angles = f"{pose.theta_l_deg:.2f}° / {pose.theta_r_deg:.2f}°"
+                self.assertEqual(win.telemetry_strip.angles_lbl.text(), angles)
+                marker_x, marker_y = win.canvas._probe_marker.get_data()
+                self.assertAlmostEqual(marker_x[0], pose.x_mm)
+                self.assertAlmostEqual(marker_y[0], pose.y_mm)
+                self.assertNotEqual((pose.x_mm, pose.y_mm), (before_pose.x_mm, before_pose.y_mm))
+                axis, delta = ("X", dx) if dx else ("Y", dy)
+                commands = after["tx_lines"][len(before["tx_lines"]):]
+                self.assertEqual(commands[-2:], [
+                    fw_cfg.PROBE_RETRACT_CMD, f"$J=G21 G91 {axis}{delta:.4f} F60.0",
+                ])
+                self.assertFalse(panel.wafer_center_btn.isEnabled())
+
+            before_read = len(transport.snapshot_internal()["tx_lines"])
+            panel.read_settings_btn.click()
+            app.processEvents()
+            self.assertTrue(win.console_drawer.is_expanded)
+            self.assertEqual(transport.snapshot_internal()["tx_lines"][before_read:], ["$$"])
+            self.assertIn("$100=", win.console_drawer.log_text())
+
+            win.zero_home()
+            app.processEvents()
+            self.assertTrue(all(button.isEnabled() for button in motion_buttons))
+            self.assertTrue(panel.wafer_center_btn.isEnabled())
+            panel.wafer_center_btn.click()
+            app.processEvents()
+            self.assertFalse(panel.read_settings_btn.isEnabled())
+            self.assertFalse(panel.wafer_center_btn.isEnabled())
+            self.assertTrue(all(not button.isEnabled() for button in motion_buttons))
+            pose = finish_move()
+            self.assertAlmostEqual(pose.x_mm, fw_cfg.WAFER_CENTER_X_MM, delta=0.1)
+            self.assertAlmostEqual(pose.y_mm, win.config.wafer_center_y_mm, delta=0.1)
+
+            panel.step_spin.setValue(2.0)
+            win.session.manual_probe_deploy()
+            tx_start = len(transport.snapshot_internal()["tx_lines"])
+            for button, dx, dy in (
+                (panel.x_plus_btn, 2.0, 0.0),
+                (panel.x_plus_btn, 2.0, 0.0),
+                (panel.y_plus_btn, 0.0, 2.0),
+                (panel.x_minus_btn, -2.0, 0.0),
+                (panel.y_minus_btn, 0.0, -2.0),
+            ):
+                old_pose = pose
+                button.click()
+                pose = finish_move()
+                self.assertAlmostEqual(pose.x_mm - old_pose.x_mm, dx, delta=0.1)
+                self.assertAlmostEqual(pose.y_mm - old_pose.y_mm, dy, delta=0.1)
+
+            commands = transport.snapshot_internal()["tx_lines"][tx_start:]
+            first_move = next(i for i, command in enumerate(commands) if command.startswith("G1 "))
+            self.assertLess(commands.index(fw_cfg.PROBE_RETRACT_CMD), first_move)
+            self.assertFalse(pose.probe_deployed)
+
+            panel.wafer_center_btn.click()
+            pose = finish_move()
+            self.assertAlmostEqual(pose.x_mm, fw_cfg.WAFER_CENTER_X_MM, delta=0.1)
+            self.assertAlmostEqual(pose.y_mm, win.config.wafer_center_y_mm, delta=0.1)
+
+            panel.motor_step_spin.setValue(1.5)
+            win.session.manual_probe_deploy()
+            for button, label, dl, dr in motor_moves:
+                axis_letter = label[0]
+                old_pose = pose
+                tx_start = len(transport.snapshot_internal()["tx_lines"])
+                button.click()
+                app.processEvents()
+                self.assertTrue(all(not button.isEnabled() for button in motion_buttons))
+                pose = finish_move()
+                self.assertAlmostEqual(pose.theta_l_deg - old_pose.theta_l_deg, dl, delta=0.01)
+                self.assertAlmostEqual(pose.theta_r_deg - old_pose.theta_r_deg, dr, delta=0.01)
+                commands = transport.snapshot_internal()["tx_lines"][tx_start:]
+                move = next(command for command in commands if command.startswith("G1 "))
+                self.assertEqual([word[0] for word in move.split()[1:]], [axis_letter, "F"])
+                self.assertLess(commands.index(fw_cfg.PROBE_RETRACT_CMD), commands.index(move))
+                self.assertFalse(pose.probe_deployed)
+
+            win.session.emergency_stop()
+            app.processEvents()
+            self.assertTrue(all(not button.isEnabled() for button in motion_buttons))
+            win.session.clear_fault()
+            app.processEvents()
+            self.assertTrue(all(button.isEnabled() for button, *_ in motor_moves))
+            self.assertTrue(all(not button.isEnabled() for button in cartesian_buttons))
+            self.assertTrue(win.session.snapshot().requires_rehome)
+        finally:
+            win.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

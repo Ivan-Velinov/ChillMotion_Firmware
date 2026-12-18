@@ -19,8 +19,9 @@ from chillmotion import config as fw_cfg
 _RE_STATUS = re.compile(r"^<([^|>]+)(.*)>$")
 _RE_SETTING_ASSIGN = re.compile(r"^(\$\d+)=([+-]?\d+(?:\.\d+)?)$")
 _RE_G1_LINE = re.compile(
-    r"^G1\s+X([+-]?\d+(?:\.\d+)?)\s+Y([+-]?\d+(?:\.\d+)?)(?:\s+F([+-]?\d+(?:\.\d+)?))?$"
+    r"^G1(?:\s+X([+-]?\d+(?:\.\d+)?))?(?:\s+Y([+-]?\d+(?:\.\d+)?))?(?:\s+F([+-]?\d+(?:\.\d+)?))?$"
 )
+_RE_JOG_LINE = re.compile(r"^\$J=G21 G91 ([XY])([+-]?\d+(?:\.\d+)?) F(\d+(?:\.\d+)?)$")
 _RE_G92_LINE = re.compile(r"^G92\s+X([+-]?\d+(?:\.\d+)?)\s+Y([+-]?\d+(?:\.\d+)?)$")
 _RE_G4_LINE = re.compile(r"^G4\s+P([+-]?\d+(?:\.\d+)?)$")
 
@@ -309,9 +310,9 @@ class PySerialGrblTransport(GrblTransport):
 
 @dataclass
 class _PlannerItem:
-    kind: str  # "G1" | "G4" | "M3" | "D1"
-    x_deg: float = 0.0
-    y_deg: float = 0.0
+    kind: str  # "G1" | "Jog" | "G4" | "M3" | "D1"
+    x_deg: float | None = None
+    y_deg: float | None = None
     feed_deg_per_min: float = 1800.0
     duration_s: float = 0.0
     probe_deployed: bool = False
@@ -414,11 +415,11 @@ class MockGrblTransport(GrblTransport):
         while remaining >= 0.0:
             if self._active is None:
                 if not self._planner:
-                    if self._state == "Run":
+                    if self._state in ("Run", "Jog"):
                         self._state = "Idle"
                     break
                 self._active = self._planner.popleft()
-                self._state = "Run"
+                self._state = "Jog" if self._active.kind == "Jog" else "Run"
 
             item = self._active
             if item.kind == "M3":
@@ -430,11 +431,18 @@ class MockGrblTransport(GrblTransport):
                 self._active = None
                 continue
 
-            if item.kind == "G1":
+            if item.kind in ("G1", "Jog"):
                 if not item.initialized:
                     item.initialized = True
                     item.start_x_deg = self._mpos_x - self._wco_x
                     item.start_y_deg = self._mpos_y - self._wco_y
+                    if item.kind == "Jog":
+                        item.x_deg = item.start_x_deg + (item.x_deg or 0.0)
+                        item.y_deg = item.start_y_deg + (item.y_deg or 0.0)
+                    if item.x_deg is None:
+                        item.x_deg = item.start_x_deg
+                    if item.y_deg is None:
+                        item.y_deg = item.start_y_deg
                     delta = max(
                         abs(item.x_deg - item.start_x_deg),
                         abs(item.y_deg - item.start_y_deg),
@@ -529,6 +537,23 @@ class MockGrblTransport(GrblTransport):
                     self._rx_event.set()
                     return
 
+                if line.startswith("$J="):
+                    jog = _RE_JOG_LINE.match(line)
+                    if jog and self._state in ("Idle", "Jog"):
+                        axis, delta, feed = jog.groups()
+                        self._planner.append(_PlannerItem(
+                            kind="Jog",
+                            x_deg=float(delta) if axis == "X" else None,
+                            y_deg=float(delta) if axis == "Y" else None,
+                            feed_deg_per_min=float(feed),
+                        ))
+                        self._state = "Jog"
+                        self._rx_queue.append("ok")
+                    else:
+                        self._rx_queue.append("error:8" if jog else "error:2")
+                    self._rx_event.set()
+                    return
+
                 if line.startswith("$"):
                     self._rx_queue.append("ok")
                     self._rx_event.set()
@@ -559,9 +584,9 @@ class MockGrblTransport(GrblTransport):
                     return
 
                 m_g1 = _RE_G1_LINE.match(line)
-                if m_g1:
-                    tx = float(m_g1.group(1))
-                    ty = float(m_g1.group(2))
+                if m_g1 and (m_g1.group(1) is not None or m_g1.group(2) is not None):
+                    tx = float(m_g1.group(1)) if m_g1.group(1) is not None else None
+                    ty = float(m_g1.group(2)) if m_g1.group(2) is not None else None
                     feed = float(m_g1.group(3)) if m_g1.group(3) else fw_cfg.FEED_DEG_PER_MIN
                     self._planner.append(
                         _PlannerItem(kind="G1", x_deg=tx, y_deg=ty, feed_deg_per_min=feed)
@@ -593,7 +618,11 @@ class MockGrblTransport(GrblTransport):
                 self._advance_locked(now_s)
                 self.tx_realtime.append(rt_byte)
 
-                if rt_byte == b"!":
+                if rt_byte in (b"!", b"\x85") and self._state == "Jog":
+                    self._planner.clear()
+                    self._active = None
+                    self._state = "Idle"
+                elif rt_byte == b"!":
                     if self._state in ("Run", "Idle"):
                         self._state = "Hold"
                 elif rt_byte == b"~":

@@ -22,9 +22,12 @@ from chillmotion.kinematics import (
     IKResult,
     angle_to_grbl_deg,
     compute_chamber_center_y,
+    solve_fk,
     solve_ik,
     unwrap_deg,
 )
+
+MAX_MOTOR_JOG_DEG = 5.0
 
 
 @dataclass(frozen=True)
@@ -180,8 +183,8 @@ class GrblGcodeController:
     def emit_g1_move(
         self,
         lines: list[str],
-        x_deg: float,
-        y_deg: float,
+        x_deg: float | None,
+        y_deg: float | None,
         feed_deg_per_min: float | None = None,
     ) -> None:
         """Emit a joint-space G1 move; raises ProbeSafetyError if probe is deployed."""
@@ -191,7 +194,12 @@ class GrblGcodeController:
                 "Emit PROBE_RETRACT_CMD before any XY travel."
             )
         feed = self.effective_feed_deg_per_min if feed_deg_per_min is None else feed_deg_per_min
-        lines.append(f"G1 X{x_deg:.4f} Y{y_deg:.4f} F{feed:.1f}")
+        axes = [
+            f"{axis}{value:.4f}"
+            for axis, value in (("X", x_deg), ("Y", y_deg))
+            if value is not None
+        ]
+        lines.append(" ".join(["G1", *axes, f"F{feed:.1f}"]))
 
     def get_grbl_settings(self) -> dict[str, float | int]:
         """Return target GRBL EEPROM settings matching this controller's configuration."""
@@ -335,6 +343,51 @@ class GrblGcodeController:
             seg_feed = self._segment_feed_deg_per_min(k, n_steps, dist)
             self.emit_g1_move(lines, gL, gR, feed_deg_per_min=seg_feed)
         return lines, last_ik
+
+    @staticmethod
+    def _motor_jog_axis(motor: str, delta_deg: float) -> str:
+        if motor not in ("left", "right"):
+            raise ValueError(f"Unknown motor {motor!r}.")
+        if not math.isfinite(delta_deg) or not 0 < abs(delta_deg) <= MAX_MOTOR_JOG_DEG:
+            raise ValueError(f"Motor jog needs a nonzero step of at most {MAX_MOTOR_JOG_DEG:g}°.")
+        return "X" if motor == "left" else "Y"
+
+    def plan_unhomed_motor_jog(self, motor: str, delta_deg: float) -> list[str]:
+        """Jog one axis relative to its current position before establishing a linkage pose."""
+        axis = self._motor_jog_axis(motor, delta_deg)
+        feed = min(60.0, self.effective_feed_deg_per_min)
+        lines: list[str] = []
+        self.emit_probe_retract(lines)
+        lines.append(f"$J=G21 G91 {axis}{delta_deg:.4f} F{feed:.1f}")
+        return lines
+
+    def plan_motor_jog(
+        self,
+        current_angles_deg: tuple[float, float],
+        motor: str,
+        delta_deg: float,
+    ) -> list[str]:
+        """Validate a small one-motor rotation on the crossed linkage branch."""
+        move_left = self._motor_jog_axis(motor, delta_deg) == "X"
+        start_left, start_right = current_angles_deg
+        samples = math.ceil(abs(delta_deg) / 0.25)
+        for i in range(samples + 1):
+            rotation = delta_deg * i / samples
+            left = start_left + (rotation if move_left else 0.0)
+            right = start_right + (0.0 if move_left else rotation)
+            fk = solve_fk(left, right, self.cal, chamber_center_y_mm=self.chamber_center_y_mm)
+            ik = solve_ik(*fk.probe_tip, self.cal, chamber_center_y_mm=self.chamber_center_y_mm)
+            if fk.probe_tip[1] < 0 or any(
+                abs(unwrap_deg(theta, solved) - theta) > 1e-4
+                for theta, solved in zip((left, right), (ik.theta_l_deg, ik.theta_r_deg))
+            ):
+                raise ValueError("Motor jog would leave the configured linkage branch.")
+
+        lines = ["G21 G90 G94"]
+        self.emit_probe_retract(lines)
+        g_left, g_right = angle_to_grbl_deg(left, right, self.cal)
+        self.emit_g1_move(lines, g_left if move_left else None, None if move_left else g_right)
+        return lines
 
     def plan_trajectory(
         self,

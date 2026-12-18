@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from chillmotion.config import WAFER_CENTER_X_MM
 from chillmotion.patterns import (
     PatternResult,
     PatternType,
@@ -48,6 +49,7 @@ from gui.widgets import (
     TuningPanel,
     WaferCanvas,
 )
+from gui.widgets.jog_panel import JogPanel
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -114,7 +116,7 @@ class ProberMainWindow(QMainWindow):
         self.workspace_splitter = QSplitter(Qt.Orientation.Horizontal)
         self.workspace_splitter.setChildrenCollapsible(False)
 
-        # Zone B: Slim Left Control Rail (Operate + Setup)
+        # Zone B: Slim Left Control Rail
         self.left_tabs = QTabWidget()
         self.left_tabs.setMinimumWidth(388)
         self.left_tabs.setMaximumWidth(440)
@@ -124,6 +126,9 @@ class ProberMainWindow(QMainWindow):
         self.setup_scroll = self._wrap_scroll(self.tuning_panel)
         self.left_tabs.addTab(self.operate_scroll, "Operate")
         self.left_tabs.addTab(self.setup_scroll, "Setup")
+        self.jog_panel = JogPanel(self)
+        self.jog_scroll = self._wrap_scroll(self.jog_panel)
+        self.left_tabs.addTab(self.jog_scroll, "Jog && Macros")
 
         # Zone C: Primary Wafer Workspace (Telemetry Strip + Canvas)
         center = QWidget(self)
@@ -188,6 +193,12 @@ class ProberMainWindow(QMainWindow):
         self.operator_panel.retract_clicked.connect(self._on_retract_clicked)
         self.operator_panel.deploy_clicked.connect(self._on_deploy_clicked)
         self.operator_panel.jog_requested.connect(self._on_jog_requested)
+        self.jog_panel.step_requested.connect(
+            lambda dx, dy: self._on_jog_requested(dx, dy, relative=True)
+        )
+        self.jog_panel.wafer_center_requested.connect(self._go_to_wafer_center)
+        self.jog_panel.read_settings_requested.connect(self._read_grbl_settings)
+        self.jog_panel.motor_rotation_requested.connect(self._rotate_motor)
 
         # Tuning Panel
         self.tuning_panel.config_changed.connect(self._on_config_changed)
@@ -519,15 +530,32 @@ class ProberMainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Deploy Failed", str(exc))
 
-    def _on_jog_requested(self, x_mm: float, y_mm: float) -> None:
+    def _on_jog_requested(self, x_mm: float, y_mm: float, *, relative: bool = False) -> None:
         if not self._confirm_live_hardware():
             return
         try:
             self.operator_panel.set_just_homed_hint(False)
             self.session.update_config(self.config)
-            self.session.manual_jog_xy(x_mm, y_mm)
+            self.session.manual_jog_xy(x_mm, y_mm, relative=relative)
         except Exception as exc:
             QMessageBox.warning(self, "Manual Move Rejected", str(exc))
+
+    def _rotate_motor(self, motor: str, delta_deg: float) -> None:
+        if not self._confirm_live_hardware():
+            return
+        try:
+            self.operator_panel.set_just_homed_hint(False)
+            self.session.update_config(self.config)
+            self.session.manual_rotate_motor(motor, delta_deg)
+        except Exception as exc:
+            QMessageBox.warning(self, "Motor Jog Rejected", str(exc))
+
+    def _go_to_wafer_center(self) -> None:
+        self._on_jog_requested(WAFER_CENTER_X_MM, self.config.wafer_center_y_mm)
+
+    def _read_grbl_settings(self) -> None:
+        self.console_drawer.set_expanded(True)
+        self._on_raw_command("$$")
 
     def _on_load_preset(self, name: str) -> None:
         if name not in self._presets:
@@ -588,7 +616,8 @@ class ProberMainWindow(QMainWindow):
         )
         self.top_bar.update_state(snap)
         self.operator_panel.update_telemetry(snap)
-        self.telemetry_strip.update_telemetry(snap)
+        self.jog_panel.update_telemetry(snap)
+        self.telemetry_strip.update_telemetry(snap, simulated=self.mock_transport is not None)
         self.console_drawer.set_input_state(connected=connected, streaming=streaming)
         self.canvas.update_pose(
             snap, force=(force_canvas or st in (MachineState.IDLE, MachineState.FAULT))
